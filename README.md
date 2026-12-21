@@ -1,0 +1,154 @@
+# `lambda`
+
+A prototype Rust transpiler that lifts **WebAssembly (Core Wasm + WasmGC)** into a strongly-typed, homoiconic Lisp-like functional IR and emits **Lean 4** and **Rocq (Coq)** definitions for formal verification of business logic.
+
+Side effects enter WebAssembly only through explicit host imports (`(import ...)`). `lambda` isolates those imports into an explicit `Effects` record so pure functions stay pure and effectful functions are parameterized over abstract effect implementations (mocks or contracts).
+
+## Pipeline Architecture
+
+```text
+Source Language (Kotlin, Dart, OCaml, MoonBit, restricted Rust/TS, etc.)
+        │
+        ▼
+  .wat / .wasm  (Core Wasm + WasmGC, explicit host imports)
+        │
+        ▼
+  wasmparser::Validator + Lifter (src/lift.rs)   [fail-closed]
+        │
+        ▼
+  Strongly-Typed Functional IR (src/ir.rs)
+        │
+        ├──► S-expression IR   (src/emit/sexp.rs)   -> *.sexp
+        ├──► Lean 4            (src/emit/lean.rs)   -> *.lean
+        └──► Rocq / Coq        (src/emit/rocq.rs)   -> *.v
+```
+
+See [docs/IR_SPEC.md](docs/IR_SPEC.md) for the IR grammar, effect propagation rules, and lowering table.
+
+## Quickstart & CLI Usage
+
+Build, test, and lint:
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+Transpile a `.wat` or `.wasm` file:
+
+```sh
+cargo run -- examples/bank.wat --target all -o target/out
+```
+
+Supported CLI options:
+
+- `--target sexp|lean|rocq|all` (also accepts `coq` as an alias for `rocq`; defaults to `all`)
+- `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`; omits to print to stdout)
+
+Verify the generated **Rocq / Coq** module and formal proofs:
+
+```sh
+coqc -Q target/out "" target/out/bank.v
+coqc -Q target/out "" examples/bank_proof.v
+```
+
+Verify the generated **Lean 4** module:
+
+```sh
+lean target/out/bank.lean
+```
+
+## Example Walkthrough (`examples/bank.wat`)
+
+[examples/bank.wat](examples/bank.wat) defines a small banking rule using WasmGC and explicit host imports:
+
+1. **Typed struct:** `(type $Account (struct (field $balance i64) (field $active i32)))` lowers to `structure Account` in Lean 4 and `Record Account` in Rocq/Coq.
+2. **External side effects:** `(import "db" "load_account" ...)` and `(import "db" "save_balance" ...)` lower into an `Effects` record with one function field per import.
+3. **Pure business logic:** `$can_withdraw` invokes no imports, so it stays a plain pure function in both targets (`can_withdraw (acct : Account) (amt : WasmI64)`).
+4. **Effectful workflow:** `$withdraw` calls `$load_account` and `$save_balance`, so it receives `(eff : Effects)` as its first parameter. Any internal function that transitively calls an effectful function also receives `(eff : Effects)`.
+5. **Identifiers preserved 1-to-1:** A pre-pass reads the Wasm `name` custom section so type, field, function, and local names survive into the IR, Lean 4, and Rocq/Coq outputs.
+
+[examples/bank_proof.v](examples/bank_proof.v) verifies three theorems over the generated `target/out/bank.v`:
+
+- `can_withdraw_spec`: `can_withdraw acct amt = 1 <-> active acct <> 0 /\ amt > 0 /\ balance acct >= amt`
+- `withdraw_inactive_fails`: for any `eff : Effects`, inactive accounts always return `-1`
+- `withdraw_nonnegative_when_allowed`: for any `eff : Effects`, allowed withdrawals return a non-negative balance
+
+## Supported Subset & Fail-Closed Design
+
+Rather than silently approximating unsupported semantics, `src/lift.rs` returns `TranspileError::Unsupported` for anything outside its verified subset.
+
+| Category | Supported | Rejected (`TranspileError::Unsupported`) |
+| --- | --- | --- |
+| **Scalar types** | `i32`, `i64`, empty/single-value results | `f32`, `f64`, `v128`, multi-value returns |
+| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `rem_s`, `and`, `or`, `xor` (`i32`/`i64`) | Unsigned ops (`div_u`, `rem_u`), shifts/rotates, bit-counts, floats |
+| **Comparisons** | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `eqz` (`i32`/`i64`) | Unsigned comparisons (`lt_u`, `le_u`, `gt_u`, `ge_u`) |
+| **Locals** | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries | Reading an outer local after it was mutated inside an `if`/`else` branch (`branch-local-mutation`) |
+| **Control flow** | `if`/`else`/`end`, `select`, `typed_select`, `nop`, `drop`, direct `call` | `loop`, `block`, `br`, `br_if`, `br_table`, `call_indirect`, `return` |
+| **WasmGC types** | Immutable `struct`, `struct.new`, `struct.get` | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
+| **Host boundary** | Function imports lifted to `Effects` | Non-function imports (memory, tables, globals) |
+| **Memory & globals** | None (pure value + WasmGC model) | Linear memory sections/loads/stores, global sections/ops |
+
+## Current Limitations & Trust Model
+
+`lambda` sits in your **Trusted Computing Base (TCB)**: a Lean 4 or Rocq proof guarantees properties of the *generated* functional model, not automatically of the original binary unless the translation preserves semantics faithfully.
+
+Key prototype limitations to keep in mind:
+
+- **Unbounded integers instead of fixed-width bitvectors:** Both `WasmI32` and `WasmI64` are currently modeled as unbounded `Int` (Lean 4) and `Z` (Rocq/Coq). Overflow-sensitive properties (two's-complement wrap-around, `INT_MIN / -1`, shifts) are **not** yet exact.
+- **Lean bitwise helper approximation:** In `src/emit/lean.rs`, `wasmAnd`, `wasmOr`, and `wasmXor` operate via `Int.toNat`, which is exact for non-negative integers and `0`/`1` boolean flags, not negative signed integers. Rocq/Coq uses `Z.land`/`Z.lor`/`Z.lxor` directly.
+- **No trap modeling:** Signed division/remainder by zero and `INT_MIN / -1` traps are not modeled in a partiality/error monad (`Option` / `Except`).
+- **Stateless `Effects` record:** Imported effects are modeled as pure functions (`eff.load_account id`). They do not yet capture sequencing over shared mutable external state (for example, calling `load_account` a second time after `save_balance` will return the same value for the same `eff`).
+- **Conditional guarantees:** Proofs over effectful functions hold *assuming* the real host implementations satisfy whatever contracts or preconditions you assume in your proof.
+- **Lean output verification:** `target/out/bank.v` and `examples/bank_proof.v` have been verified with `coqc` (Coq 8.20.1). `target/out/bank.lean` has not yet been typechecked with `lean` in the prototype environment.
+
+## Next Steps & Things Still Required
+
+### Phase 1: Exact Wasm Semantics
+- Replace unbounded `Int`/`Z` with fixed-width `BitVec 32` / `BitVec 64` in Lean 4 and modular `Z` wrappers (or a bitvector library) in Rocq/Coq so overflow and two's-complement bitwise operations match the Wasm spec exactly.
+- Add unsigned arithmetic/comparisons (`div_u`, `rem_u`, `lt_u`, `le_u`, `gt_u`, `ge_u`), shifts (`shl`, `shr_s`, `shr_u`), rotates (`rotl`, `rotr`), conversions/extensions (`i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`), and bit-count instructions.
+- Model Wasm traps (division by zero, integer overflow on `div_s`) explicitly using an `Option` or `Except Trap` monad rather than total fallback values.
+
+### Phase 2: Control Flow & Termination
+- Support structured `block`, `br`, `br_if`, `br_table`, and early `return` by lowering them to nested `match`/exception-style control flow or continuation-passing form.
+- Support `loop` and general recursion while preserving soundness in Lean 4 and Rocq/Coq (which require total terminating functions), via:
+  - structural folds/maps where recognizable,
+  - user-supplied termination measures (`decreasing_by` / `Program Fixpoint`), or
+  - an explicit bounded fuel parameter / partiality monad.
+- Support cross-branch local mutation by lifting join points into SSA phi-nodes (explicit tuple returns from `if`/`else` branches).
+
+### Phase 3: Richer Types & Component Model (WIT)
+- Support WasmGC immutable `array` types, recursive type groups (`rec`), and subtyping / tagged unions (`variant`).
+- Parse WebAssembly Component Model (WIT) metadata so high-level domain types (`bool`, `string`, `option<T>`, `result<T, E>`, `record`, `variant`, `list<T>`) map directly to idiomatic Lean 4 and Rocq/Coq ADTs instead of `i32` flags and raw structs.
+- Handle identifier collisions and reserved Lean/Rocq keywords cleanly in `sanitize_ident` (currently it only replaces invalid characters and leading digits).
+
+### Phase 4: Effect Contracts & Stateful Effects
+- Add a contract/specification annotation format (pre/post-conditions attached to `Effects` fields) emitted alongside the `Effects` record.
+- Offer an optional stateful/monadic effect encoding (`StateM` or a Free Monad / ITree) for workflows where one effect's result depends on earlier effects (e.g., `save_balance` affecting a subsequent `load_account`).
+- Add a Lean 4 companion proof (`examples/bank_proof.lean`) mirroring [examples/bank_proof.v](examples/bank_proof.v).
+
+### Phase 5: 1-to-1 Soundness & Verification Infrastructure
+- Add differential / property-based testing that executes sample `.wasm` modules in Wasmtime and compares outputs against the generated Lean 4 and Rocq/Coq evaluators on randomized inputs.
+- Preserve source-span / debug-info mappings from `.wasm` (DWARF / custom sections) through the IR into comments/metadata in `.lean` and `.v` files.
+- Set up CI checks running `cargo test`, `cargo clippy`, `coqc`/`rocq`, `lean`, and differential tests automatically on every change.
+
+### Phase 6: Real-World Language Frontends
+- Document and test end-to-end recipes compiling real languages into `lambda`'s supported subset:
+  - **WasmGC languages:** Kotlin, Dart, OCaml, MoonBit, Grain.
+  - **Core Wasm languages:** strictly pure subsets of Rust, TypeScript/AssemblyScript, or C without linear memory allocation.
+
+## Project Layout
+
+- [Cargo.toml](Cargo.toml) — crate manifest and clippy lint settings
+- [src/lib.rs](src/lib.rs) — public library API
+- [src/main.rs](src/main.rs) — `lambda` CLI entrypoint
+- [src/error.rs](src/error.rs) — `TranspileError` enum
+- [src/ir.rs](src/ir.rs) — typed functional IR AST and `sanitize_ident`
+- [src/lift.rs](src/lift.rs) — Wasm/WAT validator, name pre-scanner, stack-to-ANF lifter, and transitive effect propagation
+- [src/emit/sexp.rs](src/emit/sexp.rs) — S-expression IR emitter
+- [src/emit/lean.rs](src/emit/lean.rs) — Lean 4 emitter
+- [src/emit/rocq.rs](src/emit/rocq.rs) — Rocq / Coq emitter
+- [examples/bank.wat](examples/bank.wat) — sample WasmGC banking module
+- [examples/bank_proof.v](examples/bank_proof.v) — verified Coq proofs for `examples/bank.wat`
+- [tests/transpile.rs](tests/transpile.rs) — integration tests
+- [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification

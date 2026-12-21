@@ -1,0 +1,270 @@
+//! Strongly-typed functional intermediate representation (IR).
+//!
+//! Designed as a small, pure, homoiconic core that emits cleanly to S-expressions,
+//! Lean 4, and Rocq (Coq).
+
+/// Bit width of an integer scalar operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntWidth {
+    /// 32-bit integer.
+    I32,
+    /// 64-bit integer.
+    I64,
+}
+
+/// Static type in the functional IR.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Ty {
+    /// 32-bit integer scalar.
+    I32,
+    /// 64-bit integer scalar.
+    I64,
+    /// Boolean value (reserved for future typed boolean operations).
+    Bool,
+    /// Unit type for void-returning functions.
+    Unit,
+    /// Named WasmGC struct type.
+    Struct(String),
+}
+
+impl Ty {
+    /// Returns the integer width if this type is an integer scalar.
+    #[must_use]
+    pub const fn int_width(&self) -> Option<IntWidth> {
+        match self {
+            Self::I32 => Some(IntWidth::I32),
+            Self::I64 => Some(IntWidth::I64),
+            Self::Bool | Self::Unit | Self::Struct(_) => None,
+        }
+    }
+}
+
+/// Field declaration inside a [`StructDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDef {
+    /// Field name.
+    pub name: String,
+    /// Field type.
+    pub ty: Ty,
+}
+
+/// Algebraic product (struct) type definition lifted from WasmGC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDef {
+    /// Canonical struct name.
+    pub name: String,
+    /// Ordered list of fields.
+    pub fields: Vec<FieldDef>,
+}
+
+/// External effect declaration lifted from a WebAssembly function import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectDecl {
+    /// Wasm import module name (e.g., `"db"`).
+    pub module: String,
+    /// Wasm import field name (e.g., `"load_account"`).
+    pub name: String,
+    /// Parameter names and types.
+    pub params: Vec<(String, Ty)>,
+    /// Return type.
+    pub result: Ty,
+}
+
+/// Binary arithmetic, bitwise, or comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    /// Signed/wrapping addition.
+    Add,
+    /// Signed/wrapping subtraction.
+    Sub,
+    /// Signed/wrapping multiplication.
+    Mul,
+    /// Signed truncating division.
+    DivS,
+    /// Signed truncating remainder.
+    RemS,
+    /// Bitwise AND.
+    And,
+    /// Bitwise OR.
+    Or,
+    /// Bitwise XOR.
+    Xor,
+    /// Equality comparison (`0` or `1`).
+    Eq,
+    /// Inequality comparison (`0` or `1`).
+    Ne,
+    /// Signed less-than comparison (`0` or `1`).
+    LtS,
+    /// Signed less-than-or-equal comparison (`0` or `1`).
+    LeS,
+    /// Signed greater-than comparison (`0` or `1`).
+    GtS,
+    /// Signed greater-than-or-equal comparison (`0` or `1`).
+    GeS,
+}
+
+impl BinOp {
+    /// Returns `true` if the operator produces an `i32` boolean (`0` or `1`).
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::LtS | Self::LeS | Self::GtS | Self::GeS
+        )
+    }
+
+    /// Returns the result type of applying this binary operator at `width`.
+    #[must_use]
+    pub const fn result_ty(self, width: IntWidth) -> Ty {
+        if self.is_comparison() {
+            Ty::I32
+        } else {
+            match width {
+                IntWidth::I32 => Ty::I32,
+                IntWidth::I64 => Ty::I64,
+            }
+        }
+    }
+}
+
+/// Unary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnOp {
+    /// Compare integer operand against zero (`0` or `1` as `i32`).
+    Eqz(IntWidth),
+}
+
+/// Pure, strongly-typed functional expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    /// Integer literal with its source Wasm width.
+    IntLit {
+        /// Bit width.
+        width: IntWidth,
+        /// Signed integer value.
+        value: i64,
+    },
+    /// Variable reference.
+    Var(String),
+    /// Immutable let-binding.
+    Let {
+        /// Bound variable name.
+        name: String,
+        /// Static type of the bound expression.
+        ty: Ty,
+        /// Bound value expression.
+        value: Box<Expr>,
+        /// Body expression where `name` is in scope.
+        body: Box<Expr>,
+    },
+    /// Binary integer operation.
+    BinOp {
+        /// Operator kind.
+        op: BinOp,
+        /// Operand integer width.
+        width: IntWidth,
+        /// Left-hand operand.
+        lhs: Box<Expr>,
+        /// Right-hand operand.
+        rhs: Box<Expr>,
+    },
+    /// Unary integer operation.
+    UnOp {
+        /// Operator kind.
+        op: UnOp,
+        /// Operand expression.
+        operand: Box<Expr>,
+    },
+    /// Conditional expression (`cond != 0`).
+    If {
+        /// Condition expression (`i32`, non-zero means true).
+        cond: Box<Expr>,
+        /// Branch evaluated when `cond != 0`.
+        then_branch: Box<Expr>,
+        /// Branch evaluated when `cond == 0`.
+        else_branch: Box<Expr>,
+        /// Static result type of both branches.
+        result_ty: Ty,
+    },
+    /// Construct a WasmGC struct value.
+    StructNew {
+        /// Struct type name.
+        struct_name: String,
+        /// Field values in declaration order.
+        fields: Vec<Expr>,
+    },
+    /// Read a field from a WasmGC struct value.
+    StructGet {
+        /// Struct type name.
+        struct_name: String,
+        /// Field name.
+        field_name: String,
+        /// Struct value expression.
+        target: Box<Expr>,
+    },
+    /// Call an internal module function.
+    Call {
+        /// Callee function name.
+        func: String,
+        /// Argument expressions.
+        args: Vec<Expr>,
+    },
+    /// Call an imported host effect function.
+    EffectCall {
+        /// Effect name matching [`EffectDecl::name`].
+        effect: String,
+        /// Argument expressions.
+        args: Vec<Expr>,
+    },
+    /// Unit literal.
+    Unit,
+}
+
+/// Function definition lifted from a WebAssembly function body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncDef {
+    /// Canonical function name.
+    pub name: String,
+    /// Parameter names and types.
+    pub params: Vec<(String, Ty)>,
+    /// Return type.
+    pub result: Ty,
+    /// Whether this function directly or transitively invokes any [`EffectDecl`].
+    pub uses_effects: bool,
+    /// Pure functional body (effects are explicit `EffectCall` nodes).
+    pub body: Expr,
+}
+
+/// Complete lifted module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    /// Lifted WasmGC struct definitions.
+    pub structs: Vec<StructDef>,
+    /// Lifted imported host effects.
+    pub effects: Vec<EffectDecl>,
+    /// Lifted local functions.
+    pub functions: Vec<FuncDef>,
+    /// Exported `(export_name, internal_func_name)` pairs.
+    pub exports: Vec<(String, String)>,
+}
+
+/// Sanitizes a Wasm identifier so it is valid in Lean 4 and Rocq/Coq.
+#[must_use]
+pub fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.chars().enumerate() {
+        let valid = ch.is_ascii_alphanumeric() || ch == '_';
+        if valid {
+            if idx == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("_unnamed");
+    }
+    out
+}

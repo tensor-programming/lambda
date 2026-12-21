@@ -1,0 +1,17 @@
+[package]
+name = "lambda"
+version = "0.1.0"
+edition = "2024"
+description = "Prototype WebAssembly (Core + WasmGC) to strongly-typed functional IR transpiler targeting Lean 4 and Rocq/Coq"
+
+[dependencies]
+thiserror = "2"
+wasmparser = "0.221"
+wat = "1"
+
+[lints.clippy]
+correctness = "deny"
+suspicious = "warn"
+style = "warn"
+complexity = "warn"
+perf = "warn"
