@@ -1,0 +1,121 @@
+use lambda::{TranspileError, emit_lean, emit_rocq, emit_sexp, lift_wat};
+
+const BANK_WAT: &str = include_str!("../examples/bank.wat");
+
+#[test]
+fn lifts_bank_wasmgc_module_and_propagates_effects() {
+    let module = lift_wat(BANK_WAT).expect("bank.wat should lift cleanly");
+
+    assert_eq!(module.structs.len(), 1);
+    assert_eq!(module.structs[0].name, "Account");
+    assert_eq!(module.structs[0].fields.len(), 2);
+    assert_eq!(module.structs[0].fields[0].name, "balance");
+    assert_eq!(module.structs[0].fields[1].name, "active");
+
+    assert_eq!(module.effects.len(), 2);
+    assert_eq!(module.effects[0].module, "db");
+    assert_eq!(module.effects[0].name, "load_account");
+    assert_eq!(module.effects[1].module, "db");
+    assert_eq!(module.effects[1].name, "save_balance");
+
+    let can_withdraw = module
+        .functions
+        .iter()
+        .find(|f| f.name == "can_withdraw")
+        .expect("can_withdraw should exist");
+    assert!(!can_withdraw.uses_effects, "can_withdraw must stay pure");
+
+    let withdraw = module
+        .functions
+        .iter()
+        .find(|f| f.name == "withdraw")
+        .expect("withdraw should exist");
+    assert!(withdraw.uses_effects, "withdraw must be marked effectful");
+}
+
+#[test]
+fn emits_sexp_lean_and_rocq_outputs() {
+    let module = lift_wat(BANK_WAT).expect("bank.wat should lift cleanly");
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("(struct Account (balance i64) (active i32))"));
+    assert!(sexp.contains("(effect db/load_account"));
+    assert!(sexp.contains("(def can_withdraw"));
+    assert!(sexp.contains("(def-eff withdraw"));
+
+    let lean = emit_lean(&module);
+    assert!(lean.contains("structure Account where"));
+    assert!(lean.contains("structure Effects where"));
+    assert!(lean.contains("def can_withdraw (acct : Account) (amt : WasmI64) : WasmI32 :="));
+    assert!(lean.contains("def withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :="));
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("Record Account := mk_Account {"));
+    assert!(rocq.contains("Record Effects := mk_Effects {"));
+    assert!(rocq.contains("Definition can_withdraw (acct : Account) (amt : WasmI64) : WasmI32 :="));
+    assert!(rocq.contains("Definition withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :="));
+}
+
+#[test]
+fn rejects_linear_memory_fail_closed() {
+    let wat = r#"
+        (module
+          (memory 1)
+          (func (export "read") (param i32) (result i32)
+            (i32.load (local.get 0))))
+    "#;
+    let err = lift_wat(wat).expect_err("linear memory must be rejected");
+    assert!(
+        matches!(err, TranspileError::Unsupported { feature: "linear-memory", .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn lifts_pure_scalars_locals_select_and_if() {
+    let wat = r#"
+        (module
+          (func $clamp_min (export "clamp_min") (param $x i32) (param $lo i32) (result i32)
+            (local $tmp i32)
+            (local.set $tmp (i32.add (local.get $x) (i32.const 1)))
+            (select
+              (local.get $tmp)
+              (local.get $lo)
+              (i32.ge_s (local.get $tmp) (local.get $lo)))))
+    "#;
+    let module = lift_wat(wat).expect("scalar module should lift");
+    assert_eq!(module.functions.len(), 1);
+    assert!(!module.functions[0].uses_effects);
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("Definition clamp_min"));
+    assert!(rocq.contains("Z.geb"));
+}
+
+#[test]
+fn propagates_effects_transitively() {
+    let wat = r#"
+        (module
+          (import "env" "get_rate" (func $get_rate (result i64)))
+          (func $compute_fee (param $amt i64) (result i64)
+            (i64.mul (local.get $amt) (call $get_rate)))
+          (func $total (export "total") (param $amt i64) (result i64)
+            (i64.add (local.get $amt) (call $compute_fee (local.get $amt)))))
+    "#;
+    let module = lift_wat(wat).expect("transitive effect module should lift");
+    let compute_fee = module
+        .functions
+        .iter()
+        .find(|f| f.name == "compute_fee")
+        .expect("compute_fee");
+    let total = module
+        .functions
+        .iter()
+        .find(|f| f.name == "total")
+        .expect("total");
+    assert!(compute_fee.uses_effects);
+    assert!(total.uses_effects);
+
+    let lean = emit_lean(&module);
+    assert!(lean.contains("(compute_fee eff amt)"));
+}

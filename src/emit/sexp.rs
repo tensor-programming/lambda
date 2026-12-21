@@ -1,0 +1,187 @@
+//! Homoiconic, strongly-typed Lisp-like S-expression emitter for the IR.
+
+use std::fmt::Write;
+
+use crate::ir::{BinOp, Expr, IntWidth, Module, Ty, UnOp};
+
+/// Emits `module` as a typed Lisp-like S-expression string.
+#[must_use]
+pub fn emit_sexp(module: &Module) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "(module");
+
+    for st in &module.structs {
+        let _ = write!(out, "  (struct {}", st.name);
+        for field in &st.fields {
+            let _ = write!(out, " ({} {})", field.name, ty_sexp(&field.ty));
+        }
+        let _ = writeln!(out, ")");
+    }
+
+    for eff in &module.effects {
+        let _ = write!(out, "  (effect {}/{} (", eff.module, eff.name);
+        for (i, (pname, pty)) in eff.params.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "({pname} {})", ty_sexp(pty));
+        }
+        let _ = writeln!(out, ") {})", ty_sexp(&eff.result));
+    }
+
+    for func in &module.functions {
+        let tag = if func.uses_effects { "def-eff" } else { "def" };
+        let _ = write!(out, "  ({tag} {} (", func.name);
+        for (i, (pname, pty)) in func.params.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "({pname} {})", ty_sexp(pty));
+        }
+        let _ = writeln!(out, ") {}", ty_sexp(&func.result));
+        write_expr(&mut out, &func.body, 4);
+        let _ = writeln!(out, ")");
+    }
+
+    for (export_name, internal_name) in &module.exports {
+        let _ = writeln!(out, "  (export \"{export_name}\" {internal_name})");
+    }
+
+    out.push(')');
+    out.push('\n');
+    out
+}
+
+fn ty_sexp(ty: &Ty) -> String {
+    match ty {
+        Ty::I32 => "i32".to_string(),
+        Ty::I64 => "i64".to_string(),
+        Ty::Bool => "bool".to_string(),
+        Ty::Unit => "unit".to_string(),
+        Ty::Struct(name) => format!("(ref {name})"),
+    }
+}
+
+fn width_prefix(width: IntWidth) -> &'static str {
+    match width {
+        IntWidth::I32 => "i32",
+        IntWidth::I64 => "i64",
+    }
+}
+
+fn binop_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::DivS => "div_s",
+        BinOp::RemS => "rem_s",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+        BinOp::Xor => "xor",
+        BinOp::Eq => "eq",
+        BinOp::Ne => "ne",
+        BinOp::LtS => "lt_s",
+        BinOp::LeS => "le_s",
+        BinOp::GtS => "gt_s",
+        BinOp::GeS => "ge_s",
+    }
+}
+
+fn indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+}
+
+fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
+    indent(out, spaces);
+    match expr {
+        Expr::IntLit { width, value } => {
+            let _ = write!(out, "({}.const {value})", width_prefix(*width));
+        }
+        Expr::Var(name) => out.push_str(name),
+        Expr::Let {
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            let _ = writeln!(out, "(let ({name} {})", ty_sexp(ty));
+            write_expr(out, value, spaces + 2);
+            out.push('\n');
+            write_expr(out, body, spaces + 2);
+            out.push(')');
+        }
+        Expr::BinOp {
+            op,
+            width,
+            lhs,
+            rhs,
+        } => {
+            let _ = write!(out, "({}.{} ", width_prefix(*width), binop_name(*op));
+            write_expr(out, lhs, 0);
+            out.push(' ');
+            write_expr(out, rhs, 0);
+            out.push(')');
+        }
+        Expr::UnOp { op, operand } => match op {
+            UnOp::Eqz(width) => {
+                let _ = write!(out, "({}.eqz ", width_prefix(*width));
+                write_expr(out, operand, 0);
+                out.push(')');
+            }
+        },
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            result_ty,
+        } => {
+            let _ = writeln!(out, "(if (result {})", ty_sexp(result_ty));
+            write_expr(out, cond, spaces + 2);
+            out.push('\n');
+            write_expr(out, then_branch, spaces + 2);
+            out.push('\n');
+            write_expr(out, else_branch, spaces + 2);
+            out.push(')');
+        }
+        Expr::StructNew {
+            struct_name,
+            fields,
+        } => {
+            let _ = write!(out, "(struct.new {struct_name}");
+            for field in fields {
+                out.push(' ');
+                write_expr(out, field, 0);
+            }
+            out.push(')');
+        }
+        Expr::StructGet {
+            struct_name,
+            field_name,
+            target,
+        } => {
+            let _ = write!(out, "(struct.get {struct_name}.{field_name} ");
+            write_expr(out, target, 0);
+            out.push(')');
+        }
+        Expr::Call { func, args } => {
+            let _ = write!(out, "(call {func}");
+            for arg in args {
+                out.push(' ');
+                write_expr(out, arg, 0);
+            }
+            out.push(')');
+        }
+        Expr::EffectCall { effect, args } => {
+            let _ = write!(out, "(effect-call {effect}");
+            for arg in args {
+                out.push(' ');
+                write_expr(out, arg, 0);
+            }
+            out.push(')');
+        }
+        Expr::Unit => out.push_str("()"),
+    }
+}
