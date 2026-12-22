@@ -47,6 +47,8 @@ Supported CLI options:
 - `--standalone` (inlines `rocq/WasmBV.v` into the generated `.v` file so it compiles with no `WasmBV.vos` or `_CoqProject`)
 - `--emit-prelude` (also writes `WasmBV.v` into `-o <dir>` for exporting outside this repository; omitted by default so it does not shadow `rocq/WasmBV.v` under `_CoqProject`)
 - `--wit <file.wit>` (merges Component Model WIT domain type/effect definitions into a `.wat`/`.wasm` module; passing a `.wit` file directly as input emits its types and `Effects` record standalone)
+- `--contracts <file.contracts>` (attaches formal `requires:` / `ensures(ret):` pre/post-conditions to host effects, emitted as `Record EffectsContract` in Rocq/Coq)
+- `--effects stateless|stateful` (defaults to `stateless`; `stateful` encodes effectful functions in Rocq/Coq using `StateM S A` / `StateResM S A` over `Effects (S : Type)` while keeping pure functions unwrapped)
 
 This repository includes a root [_CoqProject](_CoqProject) mapping `-Q rocq ""` and `-Q target/out ""` so VsCoq, CoqIDE, `rocq compile`, and `coqc` resolve `WasmBV` and generated modules automatically.
 
@@ -136,7 +138,7 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 Key prototype limitations to keep in mind:
 
 - **Fixed-width bitvectors and trap monad in Rocq, unbounded `Int` in Lean:** Rocq/Coq models `WasmI32`/`WasmI64` as exact modular bitvectors (`bv 32`, `bv 64`) and trapping ops (`div`/`rem`, `unreachable`) in the `WasmRes` monad via [rocq/WasmBV.v](rocq/WasmBV.v). Lean 4 is still on the placeholder `Int` path and has not yet been migrated to `BitVec 32` / `BitVec 64` or `Except Trap`.
-- **Stateless `Effects` record:** Imported effects are modeled as pure functions (`eff.load_account id`). They do not yet capture sequencing over shared mutable external state (for example, calling `load_account` a second time after `save_balance` will return the same value for the same `eff`).
+- **Effect encoding (`stateless` vs. `stateful`):** By default (`--effects stateless`), imported effects are modeled as pure functions (`eff.load_account id`). Pass `--effects stateful` to lower effectful functions into `StateM S A` / `StateResM S A` (`Effects (S : Type)`), capturing sequential state updates across effects (e.g., `save_balance` affecting a subsequent `load_account`). Pure functions remain unwrapped in both modes.
 - **Conditional guarantees:** Proofs over effectful functions hold *assuming* the real host implementations satisfy whatever contracts or preconditions you assume in your proof.
 - **Lean output verification:** `target/out/bank.v`, `target/out/bv_ops.v`, `examples/bank_proof.v`, and `examples/bv_proof.v` have been verified with `coqc` (Coq 8.20.1). `target/out/bank.lean` compiled in the Lean playground with no errors.
 
@@ -160,13 +162,13 @@ Key prototype limitations to keep in mind:
 - [x] Hardened `sanitize_ident` (Rocq/Lean/prelude keyword escaping with `w_` prefix) and `NameScope` collision disambiguation.
 
 ### Phase 4: Effect Contracts & Stateful Effects
-- Add a contract/specification annotation format (pre/post-conditions attached to `Effects` fields) emitted alongside the `Effects` record.
-- Offer an optional stateful/monadic effect encoding (`StateM` or a Free Monad / ITree) for workflows where one effect's result depends on earlier effects (e.g., `save_balance` affecting a subsequent `load_account`).
-- Add a Lean 4 companion proof (`examples/bank_proof.lean`) mirroring [examples/bank_proof.v](examples/bank_proof.v).
+- [x] Contract/specification annotation format (`.contracts`, parsed by [src/contracts.rs](src/contracts.rs) via `--contracts <file.contracts>`) attaching `requires:` / `ensures(ret):` pre/post-conditions to `Effects` fields and emitting `Record EffectsContract` alongside `Record Effects` in Rocq/Coq.
+- [x] Optional stateful/monadic effect encoding (`--effects stateful`) using `StateM` and `StateResM` in [rocq/WasmBV.v](rocq/WasmBV.v) (with axiom-free monad laws), allowing sequential effects (`save_balance` → `load_account`) to thread external state while keeping pure functions unwrapped. See [examples/stateful_bank.wat](examples/stateful_bank.wat), [examples/stateful_bank.contracts](examples/stateful_bank.contracts), and [examples/stateful_bank_proof.v](examples/stateful_bank_proof.v).
+- [ ] (Optional / deferred) Add a Lean 4 companion proof (`examples/bank_proof.lean`) mirroring [examples/bank_proof.v](examples/bank_proof.v).
 
 ### Phase 5: 1-to-1 Soundness & Verification Infrastructure
 - [x] Automatic internal IR type-checker/self-validator ([src/check.rs](src/check.rs)) invoked at the end of `lift_wasm`.
-- [x] Three-way differential testing ([tests/differential.rs](tests/differential.rs)): compares real Wasm execution in V8 (`node`), the pure-Rust IR evaluator ([src/eval.rs](src/eval.rs)), and generated Rocq/Coq (`coqc` + `vm_compute`) across all six example `.wat` modules (`bank`, `bv_ops`, `traps_and_conv`, `control_flow`, `loops`, `phase3_types`).
+- [x] Three-way differential testing ([tests/differential.rs](tests/differential.rs)): compares real Wasm execution in V8 (`node`), the pure-Rust IR evaluator ([src/eval.rs](src/eval.rs)), and generated Rocq/Coq (`coqc` + `vm_compute`) across all seven example `.wat` modules (`bank`, `bv_ops`, `traps_and_conv`, `control_flow`, `loops`, `phase3_types`, and stateful `stateful_bank`).
 - [ ] Preserve source-span / debug-info mappings from `.wasm` (DWARF / custom sections) through the IR into comments/metadata in `.lean` and `.v` files.
 - [ ] Set up CI checks running `cargo test`, `cargo clippy`, `coqc`/`rocq`, `lean`, and differential tests automatically on every change.
 
@@ -182,6 +184,7 @@ cargo run -- examples/control_flow.wat --target all -o target/out
 cargo run -- examples/loops.wat --target all -o target/out
 cargo run -- examples/phase3_types.wat --target all -o target/out
 cargo run -- examples/domain.wit --target all -o target/out
+cargo run -- examples/stateful_bank.wat --contracts examples/stateful_bank.contracts --effects stateful --target all -o target/out
 ```
 
 ### Phase 6: Real-World Language Frontends
@@ -193,8 +196,8 @@ cargo run -- examples/domain.wit --target all -o target/out
 
 - [_CoqProject](_CoqProject) — Rocq/Coq loadpath configuration (`-Q rocq ""`, `-Q target/out ""`)
 - [rocq/WasmBV.v](rocq/WasmBV.v) — self-contained fixed-width 32/64-bit bitvector prelude
-- [src/](src/) — Rust lifter (`lift.rs`), WIT parser (`wit.rs`), IR self-validator (`check.rs`), exact IR evaluator (`eval.rs`), typed IR (`ir.rs`), and S-expression / Lean 4 / Rocq emitters
+- [src/](src/) — Rust lifter (`lift.rs`), WIT parser (`wit.rs`), effect contracts parser (`contracts.rs`), IR self-validator (`check.rs`), exact IR evaluator (`eval.rs`), typed IR (`ir.rs`), and S-expression / Lean 4 / Rocq emitters
 - [tests/](tests/) — integration tests (`transpile.rs`) and 3-way V8/IR/Rocq differential tests (`differential.rs`)
-- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, `control_flow_proof.v`, `loops.wat`, `loops_proof.v`, `phase3_types.wat`, `phase3_types_proof.v`, `domain.wit`, and `domain_proof.v`
+- [examples/](examples/) — `bank.wat`, `bank.contracts`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, `control_flow_proof.v`, `loops.wat`, `loops_proof.v`, `phase3_types.wat`, `phase3_types_proof.v`, `domain.wit`, `domain_proof.v`, `stateful_bank.wat`, `stateful_bank.contracts`, and `stateful_bank_proof.v`
 - [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification
 - [docs/SELF_VALIDATION.md](docs/SELF_VALIDATION.md) — self-validation tiers and self-hosting viability analysis

@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use lambda::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wasm, lift_wat, merge_wit, parse_wit};
+use lambda::{
+    EffectEncoding, RocqOptions, apply_contracts, emit_lean, emit_rocq_with_options, emit_sexp,
+    lift_wasm, lift_wat, merge_wit, parse_wit,
+};
 
 enum Target {
     Sexp,
@@ -24,13 +27,15 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         return Err(
-            "usage: lambda <input.wat|input.wasm|input.wit> [--wit <file.wit>] [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
+            "usage: lambda <input.wat|input.wasm|input.wit> [--wit <file.wit>] [--contracts <file.contracts>] [--effects stateless|stateful] [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
                 .to_string(),
         );
     }
 
     let mut input: Option<PathBuf> = None;
     let mut wit_path: Option<PathBuf> = None;
+    let mut contracts_path: Option<PathBuf> = None;
+    let mut effect_encoding = EffectEncoding::Stateless;
     let mut target = Target::All;
     let mut out_dir: Option<PathBuf> = None;
     let mut standalone = false;
@@ -62,6 +67,28 @@ fn run() -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "missing value for --wit".to_string())?;
                 wit_path = Some(PathBuf::from(value));
+            }
+            "--contracts" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --contracts".to_string())?;
+                contracts_path = Some(PathBuf::from(value));
+            }
+            "--effects" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --effects".to_string())?;
+                effect_encoding = match value.as_str() {
+                    "stateless" => EffectEncoding::Stateless,
+                    "stateful" => EffectEncoding::Stateful,
+                    other => {
+                        return Err(format!(
+                            "unknown --effects mode '{other}' (expected stateless|stateful)"
+                        ));
+                    }
+                };
             }
             "-o" | "--out-dir" => {
                 i += 1;
@@ -104,18 +131,22 @@ fn run() -> Result<(), String> {
         lambda::validate_module(&module).map_err(|e| e.to_string())?;
     }
 
+    if let Some(cp) = contracts_path {
+        let contracts_src = fs::read_to_string(&cp)
+            .map_err(|e| format!("failed to read '{}': {e}", cp.display()))?;
+        apply_contracts(&mut module, &contracts_src).map_err(|e| e.to_string())?;
+    }
+
     let stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("module");
 
-    let render_rocq = |m| {
-        if standalone {
-            emit_rocq_standalone(m)
-        } else {
-            emit_rocq(m)
-        }
+    let rocq_opts = RocqOptions {
+        standalone,
+        effects: effect_encoding,
     };
+    let render_rocq = |m| emit_rocq_with_options(m, rocq_opts);
 
     match (target, out_dir) {
         (Target::Sexp, None) => print!("{}", emit_sexp(&module)),

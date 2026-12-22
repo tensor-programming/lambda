@@ -659,3 +659,77 @@ Lemma wasm_unwrap_none : forall {A : Type},
 Proof.
   reflexivity.
 Qed.
+
+(* Stateful effect monad (`StateM`) and combined state + trap monad (`StateResM`) *)
+Definition StateM (S A : Type) : Type := S -> A * S.
+
+Definition state_ret {S A : Type} (x : A) : StateM S A :=
+  fun s => (x, s).
+
+Definition state_bind {S A B : Type} (m : StateM S A) (f : A -> StateM S B) : StateM S B :=
+  fun s => let '(a, s') := m s in f a s'.
+
+Definition StateResM (S A : Type) : Type := S -> WasmRes A * S.
+
+Definition state_res_ok {S A : Type} (x : A) : StateResM S A :=
+  fun s => (Ok x, s).
+
+Definition state_res_err {S A : Type} (t : Trap) : StateResM S A :=
+  fun s => (Err t, s).
+
+Definition state_res_lift_res {S A : Type} (r : WasmRes A) : StateResM S A :=
+  fun s => (r, s).
+
+Definition state_res_lift_state {S A : Type} (m : StateM S A) : StateResM S A :=
+  fun s => let '(a, s') := m s in (Ok a, s').
+
+Definition state_res_bind {S A B : Type}
+  (m : StateResM S A) (f : A -> StateResM S B) : StateResM S B :=
+  fun s =>
+    match m s with
+    | (Ok a, s') => f a s'
+    | (Err t, s') => (Err t, s')
+    end.
+
+(* Stateful monad laws (pointwise in state `s`, axiom-free) *)
+Lemma state_bind_ret_l : forall {S A B : Type} (x : A) (f : A -> StateM S B) (s : S),
+  state_bind (state_ret x) f s = f x s.
+Proof.
+  reflexivity.
+Qed.
+
+Lemma state_bind_ret_r : forall {S A : Type} (m : StateM S A) (s : S),
+  state_bind m state_ret s = m s.
+Proof.
+  intros S A m s; unfold state_bind, state_ret.
+  destruct (m s) as [a s']; reflexivity.
+Qed.
+
+Lemma state_bind_assoc : forall {S A B C : Type}
+  (m : StateM S A) (f : A -> StateM S B) (g : B -> StateM S C) (s : S),
+  state_bind (state_bind m f) g s = state_bind m (fun a => state_bind (f a) g) s.
+Proof.
+  intros S A B C m f g s; unfold state_bind.
+  destruct (m s) as [a s']; reflexivity.
+Qed.
+
+Lemma state_res_bind_ok_l : forall {S A B : Type} (x : A) (f : A -> StateResM S B) (s : S),
+  state_res_bind (state_res_ok x) f s = f x s.
+Proof.
+  reflexivity.
+Qed.
+
+Lemma state_res_bind_err_l : forall {S A B : Type} (t : Trap) (f : A -> StateResM S B) (s : S),
+  state_res_bind (state_res_err t) f s = (Err t, s).
+Proof.
+  reflexivity.
+Qed.
+
+Lemma state_res_bind_assoc : forall {S A B C : Type}
+  (m : StateResM S A) (f : A -> StateResM S B) (g : B -> StateResM S C) (s : S),
+  state_res_bind (state_res_bind m f) g s =
+  state_res_bind m (fun a => state_res_bind (f a) g) s.
+Proof.
+  intros S A B C m f g s; unfold state_res_bind.
+  destruct (m s) as [[a | t] s']; reflexivity.
+Qed.

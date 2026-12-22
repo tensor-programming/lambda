@@ -101,6 +101,17 @@ pub struct VariantDef {
     pub cases: Vec<VariantCase>,
 }
 
+/// Specification contract attached to an [`EffectDecl`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectContract {
+    /// Parameter names bound in the contract's `requires` / `ensures` formulas.
+    pub param_names: Vec<String>,
+    /// Precondition propositions (Rocq/Coq `Prop` expressions).
+    pub requires: Vec<String>,
+    /// Postcondition propositions as `(result_binder, prop_expr)` pairs.
+    pub ensures: Vec<(String, String)>,
+}
+
 /// External effect declaration lifted from a WebAssembly function import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectDecl {
@@ -112,6 +123,8 @@ pub struct EffectDecl {
     pub params: Vec<(String, Ty)>,
     /// Return type.
     pub result: Ty,
+    /// Optional pre/post-condition contract attached via `--contracts`.
+    pub contract: Option<EffectContract>,
 }
 
 /// Binary arithmetic, bitwise, or comparison operator.
@@ -584,9 +597,9 @@ const RESERVED_IDENTS: &[&str] = &[
     "import", "do", "by", "have", "show", "from", "true", "false", "while", "break", "continue",
     "mut", "abbrev", "opaque", "axiom", "partial", "unsafe", "private", "protected", "Sort",
     // Reserved prelude symbols
-    "WasmI32", "WasmI64", "WasmRes", "Trap", "Ok", "Err", "Effects", "WitResult", "WitOk",
-    "WitErr", "eff", "fuel", "fuel_rec", "list", "option", "string", "unit", "bool", "nat",
-    "Some", "None",
+    "WasmI32", "WasmI64", "WasmRes", "Trap", "Ok", "Err", "Effects", "EffectsContract", "StateM",
+    "StateResM", "WitResult", "WitOk", "WitErr", "eff", "fuel", "fuel_rec", "list", "option",
+    "string", "unit", "bool", "nat", "Some", "None",
 ];
 
 /// Sanitizes a Wasm/WIT identifier and escapes reserved Rocq, Lean 4, and prelude names.

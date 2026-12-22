@@ -43,7 +43,7 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 - `(struct Name (field ty) ...)` — lifted from a non-recursive WasmGC `struct` or WIT `record`.
 - `(struct-rec Name (field ty) ...)` — recursive WasmGC `struct` or WIT `record` (emitted as `Inductive` + projection `Definition`s in Rocq).
 - `(variant Name (Case) (Case ty) ...)` — tagged union lifted from a 1-level empty-base WasmGC subtype hierarchy or WIT `variant`/`enum`.
-- `(effect mod/name ((p0 ty) ...) ret)` — lifted from a Wasm function import `(import "mod" "name" (func ...))` or WIT `func`.
+- `(effect mod/name ((p0 ty) ...) ret [(requires "...") ...] [(ensures (r) "...") ...])` — lifted from a Wasm function import `(import "mod" "name" (func ...))` or WIT `func`, with optional contract clauses attached via `--contracts`.
 - `(def name ((p ty) ...) ret expr)` — pure non-trapping function (`uses_effects = false`, `can_trap = false`).
 - `(def-eff name ((p ty) ...) ret expr)` — effectful non-trapping function (`uses_effects = true`, `can_trap = false`); receives `(eff : Effects)` in Lean 4 / Rocq.
 - `(def-trap name ((p ty) ...) (res ret) expr)` — pure trapping function (`uses_effects = false`, `can_trap = true`); returns `WasmRes ret` in Rocq.
@@ -90,8 +90,9 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 2. After all functions are lifted, `propagate_effects` runs a fixed-point loop: if function `A` contains a `Call` to function `B` and `B.uses_effects == true`, then `A.uses_effects` is set to `true`.
 3. When emitting to Lean 4 or Rocq/Coq:
    - If a module has at least one `EffectDecl`, an `Effects` structure/record is generated containing one function field per declared effect.
-   - Pure functions (`uses_effects == false`) are emitted with no `eff` parameter.
-   - Effectful functions (`uses_effects == true`) take `(eff : Effects)` as their first parameter and pass `eff` to every `EffectCall` and every call to an effectful internal function.
+   - Pure functions (`uses_effects == false`) are emitted with no `eff` parameter (in both stateless and stateful modes).
+   - Effectful functions (`uses_effects == true`) take `(eff : Effects)` in stateless mode, or `{S : Type} (eff : Effects S)` returning `StateM S R` / `StateResM S R` in `--effects stateful` mode, threading `eff` to every `EffectCall` and every call to an effectful internal function.
+   - When contracts are attached via `--contracts`, Rocq emits `Record EffectsContract (eff : Effects) : Prop` (or `Record EffectsContract (S : Type) (eff : Effects S) : Prop` with `s_in`/`s_out` bound in stateful mode).
 
 > **Note:** Effect calls are bound to fresh `let` names in evaluation order (`res_0`, `res_1`, ...), and void-returning effect calls are bound as `_eff_N : unit`. This keeps the IR in ANF form and prevents subexpression duplication.
 

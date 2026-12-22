@@ -1,0 +1,12 @@
+// Stateless effect contracts for `examples/bank.wat`.
+
+effect db.load_account(id) {
+  requires: bv_unsigned id <> 0;
+  ensures(acct): bv_signed (balance acct) >= 0;
+}
+
+effect db.save_balance(id, new_bal) {
+  requires: bv_unsigned id <> 0;
+  requires: bv_signed new_bal >= 0;
+  ensures(ok): bv_unsigned ok = 1;
+}

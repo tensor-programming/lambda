@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lambda::emit::rocq::ROCQ_PRELUDE;
 use lambda::eval::{EvalError, EvalTrap, Value, eval_pure, eval_with_effects};
-use lambda::{emit_rocq, lift_wat};
+use lambda::{
+    EffectEncoding, RocqOptions, apply_contracts, emit_rocq, emit_rocq_with_options, lift_wat,
+};
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
@@ -19,6 +21,8 @@ const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
 const LOOPS_WAT: &str = include_str!("../examples/loops.wat");
 const PHASE3_TYPES_WAT: &str = include_str!("../examples/phase3_types.wat");
+const STATEFUL_BANK_WAT: &str = include_str!("../examples/stateful_bank.wat");
+const STATEFUL_BANK_CONTRACTS: &str = include_str!("../examples/stateful_bank.contracts");
 
 static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -319,6 +323,13 @@ fn run_coq_checks(dir: &TempDir, mod_name: &str, generated_v: &str, checks: &[St
                         else if Z.eqb (bv_unsigned id) 3 then mk_Account (i64_of_Z 0) (i32_of_Z 1)\n\
                         else mk_Account (i64_of_Z (-10)) (i32_of_Z 1))\n\
              (fun _ _ => i32_of_Z 1)."
+        );
+    }
+    if mod_name == "stateful_bank" {
+        let _ = writeln!(
+            script,
+            "Definition ledger_eff : Effects Account :=\n\
+             mk_Effects (fun _ s => (s, s)) (fun _ nb s => (i32_of_Z 1, mk_Account nb (active s)))."
         );
     }
     for (idx, expr) in checks.iter().enumerate() {
@@ -792,4 +803,191 @@ fn differential_phase3_types_v8_ir_and_rocq() {
     }
 
     run_coq_checks(&dir, "phase3_types", &emit_rocq(&module), &coq_checks);
+}
+
+#[test]
+fn differential_stateful_bank_v8_ir_and_rocq() {
+    let dir = TempDir::new("diff_stateful_bank");
+    let mut module = lift_wat(STATEFUL_BANK_WAT).unwrap();
+    apply_contracts(&mut module, STATEFUL_BANK_CONTRACTS).unwrap();
+
+    // Test-only helper to instantiate WasmGC $Account inside Node/V8.
+    let wat_with_ctor = STATEFUL_BANK_WAT
+        .trim_end()
+        .strip_suffix(')')
+        .expect("closing paren")
+        .to_string()
+        + "\n  (func (export \"__mk_account\") (param i64 i32) (result (ref $Account))\n\
+           (struct.new $Account (local.get 0) (local.get 1))))\n";
+
+    // Each scenario: (func, init_bal, init_active, args)
+    let scenarios: Vec<(&str, i64, i32, Vec<i64>)> = vec![
+        ("double_withdraw", 500, 1, vec![1, 200, 250]),
+        ("double_withdraw", 500, 1, vec![1, 300, 300]),
+        ("double_withdraw", 500, 0, vec![1, 100, 50]),
+        ("withdraw_once", 500, 1, vec![1, 0]),
+        ("withdraw_once", 500, 1, vec![1, 500]),
+        ("withdraw_split", 500, 1, vec![1, 300, 3]),
+        ("withdraw_split", 500, 1, vec![1, 300, 0]),
+    ];
+
+    let wasm_bytes = wat::parse_str(&wat_with_ctor).expect("parse stateful_bank wat");
+    let wasm_path = dir.0.join("stateful.wasm");
+    fs::write(&wasm_path, wasm_bytes).expect("write stateful.wasm");
+
+    let mut js_scenarios = String::from("[");
+    for (i, (func, bal, act, args)) in scenarios.iter().enumerate() {
+        if i > 0 {
+            js_scenarios.push(',');
+        }
+        let arg_strs: Vec<String> = args.iter().map(|a| format!(r#""{a}""#)).collect();
+        let _ = write!(
+            js_scenarios,
+            r#"{{"fn":"{func}","bal":"{bal}","act":{act},"args":[{}]}}"#,
+            arg_strs.join(",")
+        );
+    }
+    js_scenarios.push(']');
+
+    let script = format!(
+        r#"
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+const mod = new WebAssembly.Module(bytes);
+const scenarios = {js_scenarios};
+const out = scenarios.map(sc => {{
+  let curBal = BigInt(sc.bal);
+  const curAct = sc.act | 0;
+  let mkAccount = null;
+  const inst = new WebAssembly.Instance(mod, {{
+    db: {{
+      load_account: (_id) => mkAccount(curBal, curAct),
+      save_balance: (_id, nb) => {{ curBal = nb; return 1; }}
+    }}
+  }});
+  mkAccount = inst.exports.__mk_account;
+  const args = sc.args.map(a => BigInt(a));
+  try {{
+    const r = inst.exports[sc.fn](...args);
+    return {{ ok: r.toString(), bal: curBal.toString() }};
+  }} catch (e) {{
+    const msg = String(e && e.message || e).toLowerCase();
+    if (msg.includes('divide by zero')) return {{ trap: 'div_by_zero', bal: curBal.toString() }};
+    throw e;
+  }}
+}});
+process.stdout.write(JSON.stringify(out));
+"#
+    );
+    let script_path = dir.0.join("run_stateful.js");
+    fs::write(&script_path, script).expect("write run_stateful.js");
+
+    let output = Command::new("node")
+        .arg(&script_path)
+        .arg(&wasm_path)
+        .output()
+        .expect("run node stateful");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    let items: Vec<&str> = stdout
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split("},{")
+        .collect();
+    assert_eq!(items.len(), scenarios.len());
+
+    let mut coq_checks = Vec::new();
+    for ((func, init_bal, init_act, args), raw_v8) in scenarios.iter().zip(items) {
+        let mut cur_bal = *init_bal;
+        let cur_act = *init_act;
+        let mut eff_fn = |eff: &str, eargs: &[Value]| -> Result<Value, EvalError> {
+            match eff {
+                "load_account" => Ok(Value::Struct {
+                    name: "Account".to_string(),
+                    fields: vec![
+                        ("balance".to_string(), Value::I64(cur_bal)),
+                        ("active".to_string(), Value::I32(cur_act)),
+                    ],
+                }),
+                "save_balance" => {
+                    let Value::I64(nb) = eargs[1] else {
+                        panic!("expected i64 new_bal");
+                    };
+                    cur_bal = nb;
+                    Ok(Value::I32(1))
+                }
+                other => Err(EvalError::UnhandledEffect(other.to_string())),
+            }
+        };
+
+        let val_args: Vec<Value> = args.iter().map(|&a| Value::I64(a)).collect();
+        let ir = Outcome::from(eval_with_effects(&module, func, &val_args, &mut eff_fn));
+
+        let v8_bal: i64 = raw_v8
+            .split(r#""bal":""#)
+            .nth(1)
+            .expect("bal field")
+            .split('"')
+            .next()
+            .expect("bal num")
+            .parse()
+            .expect("parse bal");
+        assert_eq!(cur_bal, v8_bal, "state mismatch on {func}({args:?})");
+
+        let arg_str: Vec<String> = args
+            .iter()
+            .map(|&a| format!("(i64_of_Z {})", format_z(a)))
+            .collect();
+        let init_state = format!(
+            "(mk_Account (i64_of_Z {}) (i32_of_Z {}))",
+            format_z(*init_bal),
+            format_z(i64::from(*init_act))
+        );
+        let call = format!("{func} ledger_eff {} {init_state}", arg_str.join(" "));
+
+        if *func == "withdraw_split" {
+            match ir {
+                Outcome::I64(v) => {
+                    assert!(raw_v8.contains(&format!(r#""ok":"{v}""#)));
+                    coq_checks.push(format!(
+                        "match {call} with (Ok r, st) => andb (Z.eqb (bv_unsigned r) (bv_unsigned (i64_of_Z {}))) (Z.eqb (bv_unsigned (balance st)) (bv_unsigned (i64_of_Z {}))) | _ => false end",
+                        format_z(v),
+                        format_z(cur_bal)
+                    ));
+                }
+                Outcome::Trap(EvalTrap::DivByZero) => {
+                    assert!(raw_v8.contains(r#""trap":"div_by_zero""#));
+                    coq_checks.push(format!(
+                        "match {call} with (Err TrapDivByZero, st) => Z.eqb (bv_unsigned (balance st)) (bv_unsigned (i64_of_Z {})) | _ => false end",
+                        format_z(cur_bal)
+                    ));
+                }
+                other => panic!("unexpected withdraw_split outcome: {other:?}"),
+            }
+        } else {
+            let Outcome::I64(v) = ir else {
+                panic!("expected i64 outcome");
+            };
+            assert!(raw_v8.contains(&format!(r#""ok":"{v}""#)));
+            coq_checks.push(format!(
+                "let '(r, st) := {call} in andb (Z.eqb (bv_unsigned r) (bv_unsigned (i64_of_Z {}))) (Z.eqb (bv_unsigned (balance st)) (bv_unsigned (i64_of_Z {})))",
+                format_z(v),
+                format_z(cur_bal)
+            ));
+        }
+    }
+
+    let generated = emit_rocq_with_options(
+        &module,
+        RocqOptions {
+            standalone: false,
+            effects: EffectEncoding::Stateful,
+        },
+    );
+    run_coq_checks(&dir, "stateful_bank", &generated, &coq_checks);
 }

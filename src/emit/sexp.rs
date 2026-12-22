@@ -39,7 +39,18 @@ pub fn emit_sexp(module: &Module) -> String {
             }
             let _ = write!(out, "({pname} {})", ty_sexp(pty));
         }
-        let _ = writeln!(out, ") {})", ty_sexp(&eff.result));
+        if let Some(contract) = &eff.contract {
+            let _ = writeln!(out, ") {}", ty_sexp(&eff.result));
+            for req in &contract.requires {
+                let _ = writeln!(out, "    (requires {req:?})");
+            }
+            for (binder, ens) in &contract.ensures {
+                let _ = writeln!(out, "    (ensures ({binder}) {ens:?})");
+            }
+            let _ = writeln!(out, "  )");
+        } else {
+            let _ = writeln!(out, ") {})", ty_sexp(&eff.result));
+        }
     }
 
     for func in &module.functions {

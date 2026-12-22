@@ -5,5 +5,7 @@ pub mod rocq;
 pub mod sexp;
 
 pub use lean::emit_lean;
-pub use rocq::{emit_rocq, emit_rocq_standalone};
+pub use rocq::{
+    EffectEncoding, RocqOptions, emit_rocq, emit_rocq_standalone, emit_rocq_with_options,
+};
 pub use sexp::emit_sexp;

@@ -1093,6 +1093,7 @@ mod tests {
                 name: "ping".to_string(),
                 params: vec![],
                 result: Ty::I32,
+                contract: None,
             }],
             functions: vec![func],
             exports: vec![],

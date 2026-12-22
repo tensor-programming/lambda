@@ -4,6 +4,7 @@
 //! Lisp-like functional IR and emits Lean 4 and Rocq (Coq) definitions for formal verification.
 
 pub mod check;
+pub mod contracts;
 pub mod emit;
 pub mod error;
 pub mod eval;
@@ -12,7 +13,11 @@ pub mod lift;
 pub mod wit;
 
 pub use check::validate_module;
-pub use emit::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp};
+pub use contracts::{apply_contracts, parse_contracts};
+pub use emit::{
+    EffectEncoding, RocqOptions, emit_lean, emit_rocq, emit_rocq_standalone,
+    emit_rocq_with_options, emit_sexp,
+};
 pub use error::TranspileError;
 pub use ir::Module;
 pub use lift::{lift_wasm, lift_wat};

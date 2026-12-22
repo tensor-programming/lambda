@@ -168,6 +168,7 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
                     name: eff_scope.fresh_unique(name),
                     params: ir_params,
                     result: ir_ret,
+                    contract: None,
                 });
             }
             RawItem::TypeAlias { .. } => {}

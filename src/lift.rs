@@ -174,6 +174,7 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
             name: name.clone(),
             params,
             result: sig.result.clone(),
+            contract: None,
         });
         ctx.all_funcs.push(FuncEntry {
             name,

@@ -1,15 +1,18 @@
 use lambda::{
-    TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wat, merge_wit,
-    parse_wit,
+    EffectEncoding, RocqOptions, TranspileError, apply_contracts, emit_lean, emit_rocq,
+    emit_rocq_standalone, emit_rocq_with_options, emit_sexp, lift_wat, merge_wit, parse_wit,
 };
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
+const BANK_CONTRACTS: &str = include_str!("../examples/bank.contracts");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
 const LOOPS_WAT: &str = include_str!("../examples/loops.wat");
 const PHASE3_TYPES_WAT: &str = include_str!("../examples/phase3_types.wat");
 const DOMAIN_WIT: &str = include_str!("../examples/domain.wit");
+const STATEFUL_BANK_WAT: &str = include_str!("../examples/stateful_bank.wat");
+const STATEFUL_BANK_CONTRACTS: &str = include_str!("../examples/stateful_bank.contracts");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -390,4 +393,39 @@ fn parses_and_merges_domain_wit() {
     let mut bank = lift_wat(BANK_WAT).expect("bank.wat should lift");
     merge_wit(&mut bank, DOMAIN_WIT).expect("merge_wit should succeed");
     assert!(bank.variants.iter().any(|v| v.name == "account_status"));
+}
+
+#[test]
+fn emits_stateless_and_stateful_effect_contracts_in_rocq() {
+    let mut bank = lift_wat(BANK_WAT).expect("bank.wat should lift");
+    apply_contracts(&mut bank, BANK_CONTRACTS).expect("bank.contracts should apply");
+
+    let stateless_rocq = emit_rocq(&bank);
+    assert!(stateless_rocq.contains("Record EffectsContract (eff : Effects) : Prop"));
+    assert!(stateless_rocq.contains("load_account_spec : forall (id : WasmI64)"));
+    assert!(stateless_rocq.contains("save_balance_spec : forall (id : WasmI64) (new_bal : WasmI64)"));
+
+    let sexp = emit_sexp(&bank);
+    assert!(sexp.contains("(requires \"bv_unsigned id <> 0\")"));
+    assert!(sexp.contains("(ensures (acct) \"bv_signed (balance acct) >= 0\")"));
+
+    let mut stateful = lift_wat(STATEFUL_BANK_WAT).expect("stateful_bank.wat should lift");
+    apply_contracts(&mut stateful, STATEFUL_BANK_CONTRACTS)
+        .expect("stateful_bank.contracts should apply");
+    let stateful_rocq = emit_rocq_with_options(
+        &stateful,
+        RocqOptions {
+            standalone: false,
+            effects: EffectEncoding::Stateful,
+        },
+    );
+    assert!(stateful_rocq.contains("Record Effects (S : Type) := mk_Effects {"));
+    assert!(stateful_rocq.contains("Record EffectsContract (S : Type) (eff : Effects S) : Prop"));
+    assert!(stateful_rocq.contains("Definition can_withdraw (acct : Account) (amt : WasmI64) : WasmI32 :="));
+    assert!(stateful_rocq.contains("Definition withdraw_once {S : Type} (eff : Effects S)"));
+    assert!(stateful_rocq.contains(": StateM S WasmI64 :="));
+    assert!(stateful_rocq.contains("Definition withdraw_split {S : Type} (eff : Effects S)"));
+    assert!(stateful_rocq.contains(": StateResM S WasmI64 :="));
+    assert!(stateful_rocq.contains("state_bind"));
+    assert!(stateful_rocq.contains("state_res_bind"));
 }
