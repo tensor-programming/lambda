@@ -99,6 +99,10 @@ pub enum BinOp {
     ShrS,
     /// Logical (unsigned) shift right (shift count modulo bit width).
     ShrU,
+    /// Rotate left (count modulo bit width).
+    Rotl,
+    /// Rotate right (count modulo bit width).
+    Rotr,
     /// Equality comparison (`0` or `1`).
     Eq,
     /// Inequality comparison (`0` or `1`).
@@ -140,6 +144,12 @@ impl BinOp {
         )
     }
 
+    /// Returns `true` if the operator can trap at runtime (division/remainder by zero or `INT_MIN / -1`).
+    #[must_use]
+    pub const fn can_trap(self) -> bool {
+        matches!(self, Self::DivS | Self::DivU | Self::RemS | Self::RemU)
+    }
+
     /// Returns the result type of applying this binary operator at `width`.
     #[must_use]
     pub const fn result_ty(self, width: IntWidth) -> Ty {
@@ -159,6 +169,50 @@ impl BinOp {
 pub enum UnOp {
     /// Compare integer operand against zero (`0` or `1` as `i32`).
     Eqz(IntWidth),
+    /// Count leading zero bits.
+    Clz(IntWidth),
+    /// Count trailing zero bits.
+    Ctz(IntWidth),
+    /// Count set (1) bits.
+    Popcnt(IntWidth),
+    /// Wrap `i64` to `i32` (low 32 bits).
+    WrapI64,
+    /// Sign-extend `i32` to `i64`.
+    ExtendI32S,
+    /// Zero-extend `i32` to `i64`.
+    ExtendI32U,
+    /// Sign-extend low 8 bits within an `i32` or `i64`.
+    Extend8S(IntWidth),
+    /// Sign-extend low 16 bits within an `i32` or `i64`.
+    Extend16S(IntWidth),
+    /// Sign-extend low 32 bits within an `i64`.
+    Extend32S,
+}
+
+impl UnOp {
+    /// Returns the static result type produced by this unary operator.
+    #[must_use]
+    pub const fn result_ty(self) -> Ty {
+        match self {
+            Self::Eqz(_) | Self::WrapI64 => Ty::I32,
+            Self::ExtendI32S | Self::ExtendI32U | Self::Extend32S => Ty::I64,
+            Self::Clz(w)
+            | Self::Ctz(w)
+            | Self::Popcnt(w)
+            | Self::Extend8S(w)
+            | Self::Extend16S(w) => match w {
+                IntWidth::I32 => Ty::I32,
+                IntWidth::I64 => Ty::I64,
+            },
+        }
+    }
+}
+
+/// Kind of explicit trap raised by an [`Expr::Trap`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrapKind {
+    /// WebAssembly `unreachable` instruction.
+    Unreachable,
 }
 
 /// Pure, strongly-typed functional expression.
@@ -243,6 +297,26 @@ pub enum Expr {
         /// Argument expressions.
         args: Vec<Expr>,
     },
+    /// Explicit runtime trap (emitted inside the `WasmRes` trap monad).
+    Trap {
+        /// Trap kind.
+        kind: TrapKind,
+        /// Phantom result type expected by the enclosing context.
+        ty: Ty,
+    },
+    /// Successful value wrapped in the `WasmRes` trap monad.
+    Ok(Box<Expr>),
+    /// Monadic bind over a trapping expression (`wasm_bind value (fun name : ty => body)`).
+    TryLet {
+        /// Bound variable name.
+        name: String,
+        /// Static type of the unwrapped value.
+        ty: Ty,
+        /// Monadic (`WasmRes ty`) expression.
+        value: Box<Expr>,
+        /// Continuation returning a `WasmRes` expression.
+        body: Box<Expr>,
+    },
     /// Unit literal.
     Unit,
 }
@@ -254,11 +328,13 @@ pub struct FuncDef {
     pub name: String,
     /// Parameter names and types.
     pub params: Vec<(String, Ty)>,
-    /// Return type.
+    /// Return type (unwrapped; if `can_trap` is `true`, emitted as `WasmRes <result>`).
     pub result: Ty,
     /// Whether this function directly or transitively invokes any [`EffectDecl`].
     pub uses_effects: bool,
-    /// Pure functional body (effects are explicit `EffectCall` nodes).
+    /// Whether this function can directly or transitively trap at runtime.
+    pub can_trap: bool,
+    /// Pure functional body (effects are explicit `EffectCall` nodes; traps use `TryLet`/`Ok`/`Trap`).
     pub body: Expr,
 }
 

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::ir::{BinOp, Expr, Module, Ty, UnOp, sanitize_ident};
+use crate::ir::{BinOp, Expr, Module, TrapKind, Ty, UnOp, sanitize_ident};
 
 /// Emits `module` as a self-contained Lean 4 source file.
 #[must_use]
@@ -142,6 +142,23 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
                     write_expr(out, operand, effectful, 0);
                     out.push_str(" == 0))");
                 }
+                other => {
+                    let helper = match other {
+                        UnOp::Clz(_) => "wasmClz",
+                        UnOp::Ctz(_) => "wasmCtz",
+                        UnOp::Popcnt(_) => "wasmPopcnt",
+                        UnOp::WrapI64 => "wasmWrapI64",
+                        UnOp::ExtendI32S => "wasmExtendI32S",
+                        UnOp::ExtendI32U => "wasmExtendI32U",
+                        UnOp::Extend8S(_) => "wasmExtend8S",
+                        UnOp::Extend16S(_) => "wasmExtend16S",
+                        UnOp::Extend32S => "wasmExtend32S",
+                        UnOp::Eqz(_) => unreachable!(),
+                    };
+                    let _ = write!(out, "({helper} ");
+                    write_arg(out, operand, effectful);
+                    out.push(')');
+                }
             }
         }
         Expr::If {
@@ -201,6 +218,30 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             }
             out.push(')');
         }
+        Expr::Trap { kind, .. } => {
+            indent(out, spaces);
+            match kind {
+                TrapKind::Unreachable => out.push_str("(Except.error Trap.unreachable)"),
+            }
+        }
+        Expr::Ok(inner) => {
+            indent(out, spaces);
+            out.push_str("(Except.ok ");
+            write_arg(out, inner, effectful);
+            out.push(')');
+        }
+        Expr::TryLet {
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            indent(out, spaces);
+            let _ = write!(out, "let {} : {} <- ", sanitize_ident(name), ty_lean(ty));
+            write_expr(out, value, effectful, 0);
+            let _ = writeln!(out);
+            write_expr(out, body, effectful, spaces);
+        }
         Expr::Unit => {
             indent(out, spaces);
             out.push_str("()");
@@ -240,7 +281,9 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
         | BinOp::Xor
         | BinOp::Shl
         | BinOp::ShrS
-        | BinOp::ShrU => None,
+        | BinOp::ShrU
+        | BinOp::Rotl
+        | BinOp::Rotr => None,
         BinOp::Eq => Some("=="),
         BinOp::Ne => Some("!="),
         BinOp::LtS | BinOp::LtU => Some("<"),
@@ -275,6 +318,8 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
             BinOp::Shl => "wasmShl",
             BinOp::ShrS => "wasmShrS",
             BinOp::ShrU => "wasmShrU",
+            BinOp::Rotl => "wasmRotl",
+            BinOp::Rotr => "wasmRotr",
             _ => unreachable!(),
         };
         let _ = write!(out, "({helper} ");

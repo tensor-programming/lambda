@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::ir::{BinOp, Expr, IntWidth, Module, Ty, UnOp, sanitize_ident};
+use crate::ir::{BinOp, Expr, IntWidth, Module, TrapKind, Ty, UnOp, sanitize_ident};
 
 /// Self-contained fixed-width WebAssembly bitvector prelude (`WasmBV.v`).
 pub const ROCQ_PRELUDE: &str = include_str!("../../rocq/WasmBV.v");
@@ -85,7 +85,11 @@ fn write_rocq_body(out: &mut String, module: &Module) {
         for (pname, pty) in &func.params {
             let _ = write!(out, " ({} : {})", sanitize_ident(pname), ty_rocq(pty));
         }
-        let _ = writeln!(out, " : {} :=", ty_rocq(&func.result));
+        if func.can_trap {
+            let _ = writeln!(out, " : WasmRes {} :=", ty_rocq(&func.result));
+        } else {
+            let _ = writeln!(out, " : {} :=", ty_rocq(&func.result));
+        }
         write_expr(out, &func.body, &effectful_funcs, 2);
         let _ = writeln!(out, ".");
         let _ = writeln!(out);
@@ -136,13 +140,23 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         }
         Expr::UnOp { op, operand } => {
             indent(out, spaces);
-            match op {
-                UnOp::Eqz(_) => {
-                    out.push_str("(bv_eqz ");
-                    write_arg(out, operand, effectful);
-                    out.push(')');
-                }
-            }
+            let helper = match op {
+                UnOp::Eqz(_) => "bv_eqz",
+                UnOp::Clz(_) => "bv_clz",
+                UnOp::Ctz(_) => "bv_ctz",
+                UnOp::Popcnt(_) => "bv_popcnt",
+                UnOp::WrapI64 => "i32_wrap_i64",
+                UnOp::ExtendI32S => "i64_extend_i32_s",
+                UnOp::ExtendI32U => "i64_extend_i32_u",
+                UnOp::Extend8S(IntWidth::I32) => "i32_extend8_s",
+                UnOp::Extend16S(IntWidth::I32) => "i32_extend16_s",
+                UnOp::Extend8S(IntWidth::I64) => "i64_extend8_s",
+                UnOp::Extend16S(IntWidth::I64) => "i64_extend16_s",
+                UnOp::Extend32S => "i64_extend32_s",
+            };
+            let _ = write!(out, "({helper} ");
+            write_arg(out, operand, effectful);
+            out.push(')');
         }
         Expr::If {
             cond,
@@ -202,6 +216,31 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             }
             out.push(')');
         }
+        Expr::Trap { kind, .. } => {
+            indent(out, spaces);
+            match kind {
+                TrapKind::Unreachable => out.push_str("(Err TrapUnreachable)"),
+            }
+        }
+        Expr::Ok(inner) => {
+            indent(out, spaces);
+            out.push_str("(Ok ");
+            write_arg(out, inner, effectful);
+            out.push(')');
+        }
+        Expr::TryLet {
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            indent(out, spaces);
+            out.push_str("(wasm_bind (");
+            write_expr(out, value, effectful, 0);
+            let _ = writeln!(out, ") (fun {} : {} =>", sanitize_ident(name), ty_rocq(ty));
+            write_expr(out, body, effectful, spaces + 2);
+            out.push_str("))");
+        }
         Expr::Unit => {
             indent(out, spaces);
             out.push_str("tt");
@@ -247,6 +286,8 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
         BinOp::Shl => "bv_shl",
         BinOp::ShrS => "bv_shr_s",
         BinOp::ShrU => "bv_shr_u",
+        BinOp::Rotl => "bv_rotl",
+        BinOp::Rotr => "bv_rotr",
         BinOp::Eq => "bv_eq",
         BinOp::Ne => "bv_ne",
         BinOp::LtS => "bv_lt_s",

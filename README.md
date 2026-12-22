@@ -117,8 +117,10 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 | Category                 | Supported                                                                                                          | Rejected (`TranspileError::Unsupported`)                                                                         |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | **Scalar types**         | `i32`, `i64`, empty/single-value results                                                                           | `f32`, `f64`, `v128`, multi-value returns                                                                        |
-| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u` (`i32`/`i64`) | Rotates, bit-counts, conversions/extensions, floats                                                              |
+| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u`, `rotl`, `rotr`, `clz`, `ctz`, `popcnt` (`i32`/`i64`) | Floats |
+| **Conversions**          | `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `i32.extend8_s`, `i32.extend16_s`, `i64.extend8_s`, `i64.extend16_s`, `i64.extend32_s` | Sign-reinterpret/float conversions |
 | **Comparisons**          | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`)                    | —                                                                                                                |
+| **Traps**                | `div_s`/`div_u`/`rem_s`/`rem_u`, `unreachable` (lowered into `WasmRes` monad only for functions that can trap)     | —                                                                                                                |
 | **Locals**               | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries                                                   | Reading an outer local after it was mutated inside an `if`/`else` branch (`branch-local-mutation`)               |
 | **Control flow**         | `if`/`else`/`end`, `select`, `typed_select`, `nop`, `drop`, direct `call`                                          | `loop`, `block`, `br`, `br_if`, `br_table`, `call_indirect`, `return`                                            |
 | **WasmGC types**         | Immutable `struct`, `struct.new`, `struct.get`                                                                     | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
@@ -131,8 +133,7 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 
 Key prototype limitations to keep in mind:
 
-- **Fixed-width bitvectors in Rocq, unbounded `Int` in Lean:** Rocq/Coq now models `WasmI32` and `WasmI64` as exact modular bitvectors (`bv 32`, `bv 64`) via [rocq/WasmBV.v](rocq/WasmBV.v). Lean 4 is still on unbounded `Int` (including the `Int.toNat` approximation in `wasmAnd`/`wasmOr`/`wasmXor`) and has not yet been migrated to `BitVec 32` / `BitVec 64`.
-- **No trap modeling:** Signed division/remainder by zero and `INT_MIN / -1` traps are not modeled in a partiality/error monad (`Option` / `Except`).
+- **Fixed-width bitvectors and trap monad in Rocq, unbounded `Int` in Lean:** Rocq/Coq models `WasmI32`/`WasmI64` as exact modular bitvectors (`bv 32`, `bv 64`) and trapping ops (`div`/`rem`, `unreachable`) in the `WasmRes` monad via [rocq/WasmBV.v](rocq/WasmBV.v). Lean 4 is still on the placeholder `Int` path and has not yet been migrated to `BitVec 32` / `BitVec 64` or `Except Trap`.
 - **Stateless `Effects` record:** Imported effects are modeled as pure functions (`eff.load_account id`). They do not yet capture sequencing over shared mutable external state (for example, calling `load_account` a second time after `save_balance` will return the same value for the same `eff`).
 - **Conditional guarantees:** Proofs over effectful functions hold *assuming* the real host implementations satisfy whatever contracts or preconditions you assume in your proof.
 - **Lean output verification:** `target/out/bank.v`, `target/out/bv_ops.v`, `examples/bank_proof.v`, and `examples/bv_proof.v` have been verified with `coqc` (Coq 8.20.1). `target/out/bank.lean` compiled in the Lean playground with no errors.
@@ -142,9 +143,9 @@ Key prototype limitations to keep in mind:
 ### Phase 1: Exact Wasm Semantics
 - [x] Replace unbounded `Z` in Rocq/Coq with fixed-width bitvectors (`bv 32` / `bv 64` in [rocq/WasmBV.v](rocq/WasmBV.v)).
 - [x] Add unsigned arithmetic/comparisons (`div_u`, `rem_u`, `lt_u`, `le_u`, `gt_u`, `ge_u`) and shifts (`shl`, `shr_s`, `shr_u`).
-- [ ] Replace unbounded `Int` in Lean 4 with fixed-width `BitVec 32` / `BitVec 64`.
-- [ ] Add rotates (`rotl`, `rotr`), conversions/extensions (`i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`), and bit-count instructions.
-- [ ] Model Wasm traps (division by zero, integer overflow on `div_s`) explicitly using an `Option` or `Except Trap` monad rather than total fallback values.
+- [x] Add rotates (`rotl`, `rotr`), bit-counts (`clz`, `ctz`, `popcnt`), and integer conversions/extensions (`i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `extend8_s`/`16_s`/`32_s`).
+- [x] Model Wasm traps (`div`/`rem` by zero, `INT_MIN / -1`, `unreachable`) explicitly via the `WasmRes` trap monad in Rocq/Coq (with transitive `can_trap` propagation so pure non-trapping functions stay unwrapped).
+- [ ] Replace unbounded `Int` in Lean 4 with fixed-width `BitVec 32` / `BitVec 64` and `Except Trap`.
 
 ### Phase 2: Control Flow & Termination
 - Support structured `block`, `br`, `br_if`, `br_table`, and early `return` by lowering them to nested `match`/exception-style control flow or continuation-passing form.
@@ -179,5 +180,5 @@ Key prototype limitations to keep in mind:
 - [_CoqProject](_CoqProject) — Rocq/Coq loadpath configuration (`-Q rocq ""`, `-Q target/out ""`)
 - [rocq/WasmBV.v](rocq/WasmBV.v) — self-contained fixed-width 32/64-bit bitvector prelude
 - [src/](src/) — Rust lifter, typed IR, and S-expression / Lean 4 / Rocq emitters
-- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, and `bv_proof.v`
+- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, and `traps_and_conv_proof.v`
 - [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::ir::{BinOp, Expr, IntWidth, Module, Ty, UnOp};
+use crate::ir::{BinOp, Expr, IntWidth, Module, TrapKind, Ty, UnOp};
 
 /// Emits `module` as a typed Lisp-like S-expression string.
 #[must_use]
@@ -30,7 +30,12 @@ pub fn emit_sexp(module: &Module) -> String {
     }
 
     for func in &module.functions {
-        let tag = if func.uses_effects { "def-eff" } else { "def" };
+        let tag = match (func.uses_effects, func.can_trap) {
+            (false, false) => "def",
+            (true, false) => "def-eff",
+            (false, true) => "def-trap",
+            (true, true) => "def-eff-trap",
+        };
         let _ = write!(out, "  ({tag} {} (", func.name);
         for (i, (pname, pty)) in func.params.iter().enumerate() {
             if i > 0 {
@@ -38,7 +43,11 @@ pub fn emit_sexp(module: &Module) -> String {
             }
             let _ = write!(out, "({pname} {})", ty_sexp(pty));
         }
-        let _ = writeln!(out, ") {}", ty_sexp(&func.result));
+        if func.can_trap {
+            let _ = writeln!(out, ") (res {})", ty_sexp(&func.result));
+        } else {
+            let _ = writeln!(out, ") {}", ty_sexp(&func.result));
+        }
         write_expr(&mut out, &func.body, 4);
         let _ = writeln!(out, ")");
     }
@@ -84,6 +93,8 @@ fn binop_name(op: BinOp) -> &'static str {
         BinOp::Shl => "shl",
         BinOp::ShrS => "shr_s",
         BinOp::ShrU => "shr_u",
+        BinOp::Rotl => "rotl",
+        BinOp::Rotr => "rotr",
         BinOp::Eq => "eq",
         BinOp::Ne => "ne",
         BinOp::LtS => "lt_s",
@@ -134,13 +145,23 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
             write_expr(out, rhs, 0);
             out.push(')');
         }
-        Expr::UnOp { op, operand } => match op {
-            UnOp::Eqz(width) => {
-                let _ = write!(out, "({}.eqz ", width_prefix(*width));
-                write_expr(out, operand, 0);
-                out.push(')');
-            }
-        },
+        Expr::UnOp { op, operand } => {
+            let name = match op {
+                UnOp::Eqz(w) => format!("{}.eqz", width_prefix(*w)),
+                UnOp::Clz(w) => format!("{}.clz", width_prefix(*w)),
+                UnOp::Ctz(w) => format!("{}.ctz", width_prefix(*w)),
+                UnOp::Popcnt(w) => format!("{}.popcnt", width_prefix(*w)),
+                UnOp::WrapI64 => "i32.wrap_i64".to_string(),
+                UnOp::ExtendI32S => "i64.extend_i32_s".to_string(),
+                UnOp::ExtendI32U => "i64.extend_i32_u".to_string(),
+                UnOp::Extend8S(w) => format!("{}.extend8_s", width_prefix(*w)),
+                UnOp::Extend16S(w) => format!("{}.extend16_s", width_prefix(*w)),
+                UnOp::Extend32S => "i64.extend32_s".to_string(),
+            };
+            let _ = write!(out, "({name} ");
+            write_expr(out, operand, 0);
+            out.push(')');
+        }
         Expr::If {
             cond,
             then_branch,
@@ -189,6 +210,26 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
                 out.push(' ');
                 write_expr(out, arg, 0);
             }
+            out.push(')');
+        }
+        Expr::Trap { kind, .. } => match kind {
+            TrapKind::Unreachable => out.push_str("(trap unreachable)"),
+        },
+        Expr::Ok(inner) => {
+            out.push_str("(ok ");
+            write_expr(out, inner, 0);
+            out.push(')');
+        }
+        Expr::TryLet {
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            let _ = writeln!(out, "(try-let ({name} {})", ty_sexp(ty));
+            write_expr(out, value, spaces + 2);
+            out.push('\n');
+            write_expr(out, body, spaces + 2);
             out.push(')');
         }
         Expr::Unit => out.push_str("()"),

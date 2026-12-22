@@ -2,6 +2,7 @@ use lambda::{TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_se
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
+const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -25,6 +26,7 @@ fn lifts_bank_wasmgc_module_and_propagates_effects() {
         .find(|f| f.name == "can_withdraw")
         .expect("can_withdraw should exist");
     assert!(!can_withdraw.uses_effects, "can_withdraw must stay pure");
+    assert!(!can_withdraw.can_trap, "can_withdraw must stay non-trapping");
 
     let withdraw = module
         .functions
@@ -32,6 +34,7 @@ fn lifts_bank_wasmgc_module_and_propagates_effects() {
         .find(|f| f.name == "withdraw")
         .expect("withdraw should exist");
     assert!(withdraw.uses_effects, "withdraw must be marked effectful");
+    assert!(!withdraw.can_trap, "withdraw must stay non-trapping");
 }
 
 #[test]
@@ -123,6 +126,75 @@ fn emits_standalone_rocq_without_external_import() {
     assert!(standalone.contains("Definition can_withdraw"));
     assert!(standalone.contains("Definition withdraw"));
     assert!(!standalone.contains("Require Import WasmBV."));
+}
+
+#[test]
+fn lifts_traps_rotates_bitcounts_and_conversions() {
+    let module = lift_wat(TRAPS_AND_CONV_WAT).expect("traps_and_conv.wat should lift cleanly");
+
+    let is_trapping = |name: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"))
+            .can_trap
+    };
+
+    assert!(is_trapping("safe_div_u"));
+    assert!(is_trapping("checked_div_s"));
+    assert!(is_trapping("checked_rem_s"));
+    assert!(is_trapping("div_plus_one"));
+    assert!(is_trapping("require_nonneg"));
+
+    assert!(!is_trapping("rotl_i32"));
+    assert!(!is_trapping("rotr_i32"));
+    assert!(!is_trapping("clz_i32"));
+    assert!(!is_trapping("ctz_i32"));
+    assert!(!is_trapping("popcnt_i32"));
+    assert!(!is_trapping("roundtrip_s"));
+    assert!(!is_trapping("roundtrip_u"));
+    assert!(!is_trapping("sign_ext8"));
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("WasmRes WasmI32"));
+    assert!(rocq.contains("wasm_bind"));
+    assert!(rocq.contains("(Err TrapUnreachable)"));
+    assert!(rocq.contains("bv_rotl"));
+    assert!(rocq.contains("bv_rotr"));
+    assert!(rocq.contains("bv_clz"));
+    assert!(rocq.contains("bv_ctz"));
+    assert!(rocq.contains("bv_popcnt"));
+    assert!(rocq.contains("i32_wrap_i64"));
+    assert!(rocq.contains("i64_extend_i32_s"));
+    assert!(rocq.contains("i64_extend_i32_u"));
+    assert!(rocq.contains("i32_extend8_s"));
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("(def-trap checked_div_s"));
+    assert!(sexp.contains("(try-let "));
+    assert!(sexp.contains("(trap unreachable)"));
+    assert!(sexp.contains("i32.wrap_i64"));
+}
+
+#[test]
+fn propagates_traps_transitively() {
+    let wat = r#"
+        (module
+          (func $inner (param $a i32) (param $b i32) (result i32)
+            (i32.div_u (local.get $a) (local.get $b)))
+          (func $outer (export "outer") (param $a i32) (param $b i32) (result i32)
+            (i32.add (call $inner (local.get $a) (local.get $b)) (i32.const 1))))
+    "#;
+    let module = lift_wat(wat).expect("transitive trap module should lift");
+    let inner = module.functions.iter().find(|f| f.name == "inner").unwrap();
+    let outer = module.functions.iter().find(|f| f.name == "outer").unwrap();
+    assert!(inner.can_trap);
+    assert!(outer.can_trap);
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("Definition outer (a : WasmI32) (b : WasmI32) : WasmRes WasmI32 :="));
+    assert!(rocq.contains("wasm_bind ((inner a b))"));
 }
 
 #[test]

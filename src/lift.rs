@@ -12,7 +12,9 @@ use wasmparser::{
 };
 
 use crate::error::TranspileError;
-use crate::ir::{BinOp, EffectDecl, Expr, FieldDef, FuncDef, IntWidth, Module, StructDef, Ty, UnOp};
+use crate::ir::{
+    BinOp, EffectDecl, Expr, FieldDef, FuncDef, IntWidth, Module, StructDef, TrapKind, Ty, UnOp,
+};
 
 /// Parses WebAssembly text format (`.wat`) and lifts it into the typed IR.
 ///
@@ -204,6 +206,8 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
     }
 
     propagate_effects(&mut functions);
+    propagate_traps(&mut functions);
+    lower_traps(&mut functions);
 
     Ok(Module {
         structs: ctx.structs,
@@ -420,16 +424,22 @@ struct BlockFrame {
     /// Locals mutated inside a child `if`/`else` branch that have not been overwritten
     /// in this frame yet. Reading one returns `Unsupported` (fail-closed).
     poisoned_locals: HashSet<u32>,
+    /// Whether an `unreachable` instruction was reached in the current branch.
+    unreachable: bool,
+    /// Nesting depth of dead structured blocks skipped after `unreachable`.
+    dead_depth: usize,
 }
 
 enum FrameKind {
     Func,
-    If {
-        cond: Expr,
-        pre_locals: Vec<(Expr, Ty)>,
-        then_expr: Option<Expr>,
-        then_writes: HashSet<u32>,
-    },
+    If(Box<IfFrame>),
+}
+
+struct IfFrame {
+    cond: Expr,
+    pre_locals: Vec<(Expr, Ty)>,
+    then_expr: Option<Expr>,
+    then_writes: HashSet<u32>,
 }
 
 fn is_trivial(expr: &Expr) -> bool {
@@ -499,9 +509,12 @@ fn lift_function(
         locals,
         local_writes: HashSet::new(),
         poisoned_locals: HashSet::new(),
+        unreachable: false,
+        dead_depth: 0,
     }];
     let mut fresh_counter: usize = 0;
     let mut uses_effects = false;
+    let mut can_trap = false;
 
     let mut next_fresh = |prefix: &str| {
         let id = fresh_counter;
@@ -512,8 +525,35 @@ fn lift_function(
     let mut ops = body.get_operators_reader()?;
     while !ops.eof() {
         let op = ops.read()?;
+        // Skip unreachable dead code while keeping structured block/if/else/end balanced.
+        if current_frame_mut(&mut frames)?.unreachable {
+            let frame = current_frame_mut(&mut frames)?;
+            match op {
+                Operator::If { .. } | Operator::Block { .. } | Operator::Loop { .. } => {
+                    frame.dead_depth += 1;
+                    continue;
+                }
+                Operator::Else if frame.dead_depth == 0 => {
+                    // Fall through to normal Else handling below.
+                }
+                Operator::End if frame.dead_depth > 0 => {
+                    frame.dead_depth -= 1;
+                    continue;
+                }
+                Operator::End => {
+                    // Fall through to normal End handling below.
+                }
+                _ => continue,
+            }
+        }
         match op {
             Operator::Nop => {}
+            Operator::Unreachable => {
+                can_trap = true;
+                let frame = current_frame_mut(&mut frames)?;
+                frame.unreachable = true;
+                frame.dead_depth = 0;
+            }
             Operator::Drop => {
                 let frame = current_frame_mut(&mut frames)?;
                 let (expr, ty) = pop_stack(frame)?;
@@ -616,16 +656,30 @@ fn lift_function(
             Operator::I32Add => push_binop(&mut frames, BinOp::Add, IntWidth::I32)?,
             Operator::I32Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I32)?,
             Operator::I32Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I32)?,
-            Operator::I32DivS => push_binop(&mut frames, BinOp::DivS, IntWidth::I32)?,
-            Operator::I32DivU => push_binop(&mut frames, BinOp::DivU, IntWidth::I32)?,
-            Operator::I32RemS => push_binop(&mut frames, BinOp::RemS, IntWidth::I32)?,
-            Operator::I32RemU => push_binop(&mut frames, BinOp::RemU, IntWidth::I32)?,
+            Operator::I32DivS => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::DivS, IntWidth::I32)?;
+            }
+            Operator::I32DivU => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::DivU, IntWidth::I32)?;
+            }
+            Operator::I32RemS => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::RemS, IntWidth::I32)?;
+            }
+            Operator::I32RemU => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::RemU, IntWidth::I32)?;
+            }
             Operator::I32And => push_binop(&mut frames, BinOp::And, IntWidth::I32)?,
             Operator::I32Or => push_binop(&mut frames, BinOp::Or, IntWidth::I32)?,
             Operator::I32Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I32)?,
             Operator::I32Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I32)?,
             Operator::I32ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I32)?,
             Operator::I32ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I32)?,
+            Operator::I32Rotl => push_binop(&mut frames, BinOp::Rotl, IntWidth::I32)?,
+            Operator::I32Rotr => push_binop(&mut frames, BinOp::Rotr, IntWidth::I32)?,
             Operator::I32Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I32)?,
             Operator::I32Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I32)?,
             Operator::I32LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I32)?,
@@ -636,21 +690,38 @@ fn lift_function(
             Operator::I32LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I32)?,
             Operator::I32GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I32)?,
             Operator::I32GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I32)?,
-            Operator::I32Eqz => push_eqz(&mut frames, IntWidth::I32)?,
+            Operator::I32Eqz => push_unop(&mut frames, UnOp::Eqz(IntWidth::I32))?,
+            Operator::I32Clz => push_unop(&mut frames, UnOp::Clz(IntWidth::I32))?,
+            Operator::I32Ctz => push_unop(&mut frames, UnOp::Ctz(IntWidth::I32))?,
+            Operator::I32Popcnt => push_unop(&mut frames, UnOp::Popcnt(IntWidth::I32))?,
 
             Operator::I64Add => push_binop(&mut frames, BinOp::Add, IntWidth::I64)?,
             Operator::I64Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I64)?,
             Operator::I64Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I64)?,
-            Operator::I64DivS => push_binop(&mut frames, BinOp::DivS, IntWidth::I64)?,
-            Operator::I64DivU => push_binop(&mut frames, BinOp::DivU, IntWidth::I64)?,
-            Operator::I64RemS => push_binop(&mut frames, BinOp::RemS, IntWidth::I64)?,
-            Operator::I64RemU => push_binop(&mut frames, BinOp::RemU, IntWidth::I64)?,
+            Operator::I64DivS => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::DivS, IntWidth::I64)?;
+            }
+            Operator::I64DivU => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::DivU, IntWidth::I64)?;
+            }
+            Operator::I64RemS => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::RemS, IntWidth::I64)?;
+            }
+            Operator::I64RemU => {
+                can_trap = true;
+                push_binop(&mut frames, BinOp::RemU, IntWidth::I64)?;
+            }
             Operator::I64And => push_binop(&mut frames, BinOp::And, IntWidth::I64)?,
             Operator::I64Or => push_binop(&mut frames, BinOp::Or, IntWidth::I64)?,
             Operator::I64Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I64)?,
             Operator::I64Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I64)?,
             Operator::I64ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I64)?,
             Operator::I64ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I64)?,
+            Operator::I64Rotl => push_binop(&mut frames, BinOp::Rotl, IntWidth::I64)?,
+            Operator::I64Rotr => push_binop(&mut frames, BinOp::Rotr, IntWidth::I64)?,
             Operator::I64Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I64)?,
             Operator::I64Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I64)?,
             Operator::I64LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I64)?,
@@ -661,7 +732,19 @@ fn lift_function(
             Operator::I64LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I64)?,
             Operator::I64GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I64)?,
             Operator::I64GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I64)?,
-            Operator::I64Eqz => push_eqz(&mut frames, IntWidth::I64)?,
+            Operator::I64Eqz => push_unop(&mut frames, UnOp::Eqz(IntWidth::I64))?,
+            Operator::I64Clz => push_unop(&mut frames, UnOp::Clz(IntWidth::I64))?,
+            Operator::I64Ctz => push_unop(&mut frames, UnOp::Ctz(IntWidth::I64))?,
+            Operator::I64Popcnt => push_unop(&mut frames, UnOp::Popcnt(IntWidth::I64))?,
+
+            Operator::I32WrapI64 => push_unop(&mut frames, UnOp::WrapI64)?,
+            Operator::I64ExtendI32S => push_unop(&mut frames, UnOp::ExtendI32S)?,
+            Operator::I64ExtendI32U => push_unop(&mut frames, UnOp::ExtendI32U)?,
+            Operator::I32Extend8S => push_unop(&mut frames, UnOp::Extend8S(IntWidth::I32))?,
+            Operator::I32Extend16S => push_unop(&mut frames, UnOp::Extend16S(IntWidth::I32))?,
+            Operator::I64Extend8S => push_unop(&mut frames, UnOp::Extend8S(IntWidth::I64))?,
+            Operator::I64Extend16S => push_unop(&mut frames, UnOp::Extend16S(IntWidth::I64))?,
+            Operator::I64Extend32S => push_unop(&mut frames, UnOp::Extend32S)?,
 
             Operator::Select | Operator::TypedSelect { .. } => {
                 let frame = current_frame_mut(&mut frames)?;
@@ -686,37 +769,43 @@ fn lift_function(
                 let pre_locals = outer.locals.clone();
                 let pre_poisoned = outer.poisoned_locals.clone();
                 frames.push(BlockFrame {
-                    kind: FrameKind::If {
+                    kind: FrameKind::If(Box::new(IfFrame {
                         cond,
                         pre_locals: pre_locals.clone(),
                         then_expr: None,
                         then_writes: HashSet::new(),
-                    },
+                    })),
                     result_ty,
                     stack: Vec::new(),
                     bindings: Vec::new(),
                     locals: pre_locals,
                     local_writes: HashSet::new(),
                     poisoned_locals: pre_poisoned,
+                    unreachable: false,
+                    dead_depth: 0,
                 });
             }
             Operator::Else => {
                 let frame = current_frame_mut(&mut frames)?;
-                let then_val = pop_branch_result(frame)?;
+                let then_val = if frame.unreachable {
+                    Expr::Trap {
+                        kind: TrapKind::Unreachable,
+                        ty: frame.result_ty.clone(),
+                    }
+                } else {
+                    pop_branch_result(frame)?
+                };
                 let then_bindings = std::mem::take(&mut frame.bindings);
                 let then_expr = fold_bindings(then_bindings, then_val);
                 let writes = std::mem::take(&mut frame.local_writes);
                 frame.stack.clear();
+                frame.unreachable = false;
+                frame.dead_depth = 0;
                 match &mut frame.kind {
-                    FrameKind::If {
-                        pre_locals,
-                        then_expr: slot,
-                        then_writes,
-                        ..
-                    } => {
-                        *slot = Some(then_expr);
-                        *then_writes = writes;
-                        frame.locals = pre_locals.clone();
+                    FrameKind::If(if_frame) => {
+                        if_frame.then_expr = Some(then_expr);
+                        if_frame.then_writes = writes;
+                        frame.locals = if_frame.pre_locals.clone();
                     }
                     FrameKind::Func => {
                         return Err(TranspileError::InvalidIr(
@@ -731,33 +820,42 @@ fn lift_function(
                     .ok_or_else(|| TranspileError::InvalidIr("unmatched end".to_string()))?;
                 match frame.kind {
                     FrameKind::Func => {
-                        let tail = pop_result_from_vec(frame.stack, &frame.result_ty)?;
+                        let tail = if frame.unreachable {
+                            Expr::Trap {
+                                kind: TrapKind::Unreachable,
+                                ty: frame.result_ty.clone(),
+                            }
+                        } else {
+                            pop_result_from_vec(frame.stack, &frame.result_ty)?
+                        };
                         let body = fold_bindings(frame.bindings, tail);
                         return Ok(FuncDef {
                             name: entry.name.clone(),
                             params,
                             result: entry.sig.result.clone(),
                             uses_effects,
+                            can_trap,
                             body,
                         });
                     }
-                    FrameKind::If {
-                        cond,
-                        then_expr,
-                        then_writes,
-                        ..
-                    } => {
+                    FrameKind::If(if_frame) => {
+                        let IfFrame {
+                            cond,
+                            then_expr,
+                            then_writes,
+                            ..
+                        } = *if_frame;
+                        let tail = if frame.unreachable {
+                            Expr::Trap {
+                                kind: TrapKind::Unreachable,
+                                ty: frame.result_ty.clone(),
+                            }
+                        } else {
+                            pop_result_from_vec(frame.stack, &frame.result_ty)?
+                        };
                         let (then_body, else_body) = match then_expr {
-                            Some(t) => {
-                                let e_tail =
-                                    pop_result_from_vec(frame.stack, &frame.result_ty)?;
-                                (t, fold_bindings(frame.bindings, e_tail))
-                            }
-                            None => {
-                                let t_tail =
-                                    pop_result_from_vec(frame.stack, &frame.result_ty)?;
-                                (fold_bindings(frame.bindings, t_tail), Expr::Unit)
-                            }
+                            Some(t) => (t, fold_bindings(frame.bindings, tail)),
+                            None => (fold_bindings(frame.bindings, tail), Expr::Unit),
                         };
                         let if_expr = Expr::If {
                             cond: Box::new(cond),
@@ -919,15 +1017,16 @@ fn push_binop(frames: &mut [BlockFrame], op: BinOp, width: IntWidth) -> Result<(
     Ok(())
 }
 
-fn push_eqz(frames: &mut [BlockFrame], width: IntWidth) -> Result<(), TranspileError> {
+fn push_unop(frames: &mut [BlockFrame], op: UnOp) -> Result<(), TranspileError> {
     let frame = current_frame_mut(frames)?;
     let (operand, _) = pop_stack(frame)?;
+    let result_ty = op.result_ty();
     frame.stack.push((
         Expr::UnOp {
-            op: UnOp::Eqz(width),
+            op,
             operand: Box::new(operand),
         },
-        Ty::I32,
+        result_ty,
     ));
     Ok(())
 }
@@ -991,12 +1090,12 @@ fn propagate_effects(functions: &mut [FuncDef]) {
 
 fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit => false,
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => false,
         Expr::EffectCall { .. } => true,
         Expr::Call { func, args } => {
             targets.contains(func) || args.iter().any(|a| expr_calls_any(a, targets))
         }
-        Expr::Let { value, body, .. } => {
+        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
             expr_calls_any(value, targets) || expr_calls_any(body, targets)
         }
         Expr::BinOp { lhs, rhs, .. } => {
@@ -1015,5 +1114,365 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
         }
         Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any(f, targets)),
         Expr::StructGet { target, .. } => expr_calls_any(target, targets),
+        Expr::Ok(inner) => expr_calls_any(inner, targets),
     }
+}
+
+/// Fixed-point propagation of `can_trap` across internal function calls.
+fn propagate_traps(functions: &mut [FuncDef]) {
+    let mut trapping: HashSet<String> = functions
+        .iter()
+        .filter(|f| f.can_trap)
+        .map(|f| f.name.clone())
+        .collect();
+
+    loop {
+        let mut changed = false;
+        for func in functions.iter_mut() {
+            if !func.can_trap && expr_calls_any_trap(&func.body, &trapping) {
+                func.can_trap = true;
+                trapping.insert(func.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
+    match expr {
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit => false,
+        Expr::Trap { .. } => true,
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            op.can_trap()
+                || expr_calls_any_trap(lhs, trapping)
+                || expr_calls_any_trap(rhs, trapping)
+        }
+        Expr::Call { func, args } => {
+            trapping.contains(func) || args.iter().any(|a| expr_calls_any_trap(a, trapping))
+        }
+        Expr::EffectCall { args, .. } => args.iter().any(|a| expr_calls_any_trap(a, trapping)),
+        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
+            expr_calls_any_trap(value, trapping) || expr_calls_any_trap(body, trapping)
+        }
+        Expr::UnOp { operand, .. } => expr_calls_any_trap(operand, trapping),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_calls_any_trap(cond, trapping)
+                || expr_calls_any_trap(then_branch, trapping)
+                || expr_calls_any_trap(else_branch, trapping)
+        }
+        Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any_trap(f, trapping)),
+        Expr::StructGet { target, .. } => expr_calls_any_trap(target, trapping),
+        Expr::Ok(inner) => expr_calls_any_trap(inner, trapping),
+    }
+}
+
+/// Lowers every function with `can_trap == true` into explicit `WasmRes` monadic form.
+/// Non-trapping functions are left completely untouched.
+fn lower_traps(functions: &mut [FuncDef]) {
+    let trapping_funcs: HashSet<String> = functions
+        .iter()
+        .filter(|f| f.can_trap)
+        .map(|f| f.name.clone())
+        .collect();
+    let func_ret_tys: HashMap<String, Ty> = functions
+        .iter()
+        .map(|f| (f.name.clone(), f.result.clone()))
+        .collect();
+
+    for func in functions.iter_mut() {
+        if !func.can_trap {
+            continue;
+        }
+        let mut ctx = TrapLowerCtx {
+            trapping_funcs: &trapping_funcs,
+            func_ret_tys: &func_ret_tys,
+            counter: 0,
+        };
+        let old_body = std::mem::replace(&mut func.body, Expr::Unit);
+        func.body = ctx.lower_monadic(old_body);
+    }
+}
+
+struct TrapLowerCtx<'a> {
+    trapping_funcs: &'a HashSet<String>,
+    func_ret_tys: &'a HashMap<String, Ty>,
+    counter: usize,
+}
+
+impl TrapLowerCtx<'_> {
+    fn fresh(&mut self) -> String {
+        let id = self.counter;
+        self.counter += 1;
+        format!("_try_{id}")
+    }
+
+    fn is_direct_monadic(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Trap { .. } | Expr::Ok(_) | Expr::TryLet { .. } => true,
+            Expr::BinOp { op, .. } => op.can_trap(),
+            Expr::Call { func, .. } => self.trapping_funcs.contains(func),
+            _ => false,
+        }
+    }
+
+    /// Lowers an expression in tail position so its result has type `WasmRes T`.
+    fn lower_monadic(&mut self, expr: Expr) -> Expr {
+        match expr {
+            Expr::Let {
+                name,
+                ty,
+                value,
+                body,
+            } => {
+                let mut binds = Vec::new();
+                let value = *value;
+                if self.is_direct_monadic(&value) {
+                    // Hoist any trapping subexpressions inside the direct monadic value's args,
+                    // then reuse `name` directly for the `TryLet` binding.
+                    let mon_val = self.lower_direct_monadic_args(value, &mut binds);
+                    let mon_body = self.lower_monadic(*body);
+                    let tail = Expr::TryLet {
+                        name,
+                        ty,
+                        value: Box::new(mon_val),
+                        body: Box::new(mon_body),
+                    };
+                    wrap_try_binds(binds, tail)
+                } else {
+                    let pure_val = self.lower_pure(value, &mut binds);
+                    let mon_body = self.lower_monadic(*body);
+                    let tail = Expr::Let {
+                        name,
+                        ty,
+                        value: Box::new(pure_val),
+                        body: Box::new(mon_body),
+                    };
+                    wrap_try_binds(binds, tail)
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                result_ty,
+            } => {
+                let mut binds = Vec::new();
+                let pure_cond = self.lower_pure(*cond, &mut binds);
+                let mon_then = self.lower_monadic(*then_branch);
+                let mon_else = self.lower_monadic(*else_branch);
+                let tail = Expr::If {
+                    cond: Box::new(pure_cond),
+                    then_branch: Box::new(mon_then),
+                    else_branch: Box::new(mon_else),
+                    result_ty,
+                };
+                wrap_try_binds(binds, tail)
+            }
+            Expr::Trap { .. } => expr,
+            other if self.is_direct_monadic(&other) => {
+                let mut binds = Vec::new();
+                let mon = self.lower_direct_monadic_args(other, &mut binds);
+                wrap_try_binds(binds, mon)
+            }
+            other => {
+                let mut binds = Vec::new();
+                let pure = self.lower_pure(other, &mut binds);
+                wrap_try_binds(binds, Expr::Ok(Box::new(pure)))
+            }
+        }
+    }
+
+    fn lower_direct_monadic_args(
+        &mut self,
+        expr: Expr,
+        binds: &mut Vec<(String, Ty, Expr)>,
+    ) -> Expr {
+        match expr {
+            Expr::BinOp {
+                op,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let lhs = self.lower_pure(*lhs, binds);
+                let rhs = self.lower_pure(*rhs, binds);
+                Expr::BinOp {
+                    op,
+                    width,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }
+            }
+            Expr::Call { func, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::Call { func, args }
+            }
+            other => other,
+        }
+    }
+
+    /// Lowers an expression in value position, hoisting any trapping subexpressions into `binds`.
+    fn lower_pure(&mut self, expr: Expr, binds: &mut Vec<(String, Ty, Expr)>) -> Expr {
+        match expr {
+            Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit => expr,
+            Expr::BinOp {
+                op,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let lhs = self.lower_pure(*lhs, binds);
+                let rhs = self.lower_pure(*rhs, binds);
+                let node = Expr::BinOp {
+                    op,
+                    width,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+                if op.can_trap() {
+                    let name = self.fresh();
+                    let ty = op.result_ty(width);
+                    binds.push((name.clone(), ty, node));
+                    Expr::Var(name)
+                } else {
+                    node
+                }
+            }
+            Expr::UnOp { op, operand } => {
+                let operand = self.lower_pure(*operand, binds);
+                Expr::UnOp {
+                    op,
+                    operand: Box::new(operand),
+                }
+            }
+            Expr::Call { func, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                let is_trapping = self.trapping_funcs.contains(&func);
+                let ret_ty = self.func_ret_tys.get(&func).cloned().unwrap_or(Ty::Unit);
+                let node = Expr::Call { func, args };
+                if is_trapping {
+                    let name = self.fresh();
+                    binds.push((name.clone(), ret_ty, node));
+                    Expr::Var(name)
+                } else {
+                    node
+                }
+            }
+            Expr::EffectCall { effect, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::EffectCall { effect, args }
+            }
+            Expr::StructNew {
+                struct_name,
+                fields,
+            } => {
+                let fields = fields
+                    .into_iter()
+                    .map(|f| self.lower_pure(f, binds))
+                    .collect();
+                Expr::StructNew {
+                    struct_name,
+                    fields,
+                }
+            }
+            Expr::StructGet {
+                struct_name,
+                field_name,
+                target,
+            } => {
+                let target = self.lower_pure(*target, binds);
+                Expr::StructGet {
+                    struct_name,
+                    field_name,
+                    target: Box::new(target),
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                result_ty,
+            } => {
+                if expr_calls_any_trap(&then_branch, self.trapping_funcs)
+                    || expr_calls_any_trap(&else_branch, self.trapping_funcs)
+                {
+                    let cond = self.lower_pure(*cond, binds);
+                    let mon_then = self.lower_monadic(*then_branch);
+                    let mon_else = self.lower_monadic(*else_branch);
+                    let name = self.fresh();
+                    let if_node = Expr::If {
+                        cond: Box::new(cond),
+                        then_branch: Box::new(mon_then),
+                        else_branch: Box::new(mon_else),
+                        result_ty: result_ty.clone(),
+                    };
+                    binds.push((name.clone(), result_ty, if_node));
+                    Expr::Var(name)
+                } else {
+                    let cond = self.lower_pure(*cond, binds);
+                    Expr::If {
+                        cond: Box::new(cond),
+                        then_branch,
+                        else_branch,
+                        result_ty,
+                    }
+                }
+            }
+            Expr::Let {
+                name,
+                ty,
+                value,
+                body,
+            } => {
+                let val_expr = self.lower_pure(*value, binds);
+                let body_expr = self.lower_pure(*body, binds);
+                Expr::Let {
+                    name,
+                    ty,
+                    value: Box::new(val_expr),
+                    body: Box::new(body_expr),
+                }
+            }
+            Expr::Trap { kind, ty } => {
+                let name = self.fresh();
+                binds.push((
+                    name.clone(),
+                    ty.clone(),
+                    Expr::Trap { kind, ty },
+                ));
+                Expr::Var(name)
+            }
+            Expr::Ok(inner) => self.lower_pure(*inner, binds),
+            Expr::TryLet { .. } => expr,
+        }
+    }
+}
+
+fn wrap_try_binds(binds: Vec<(String, Ty, Expr)>, tail: Expr) -> Expr {
+    binds
+        .into_iter()
+        .rev()
+        .fold(tail, |body, (name, ty, value)| Expr::TryLet {
+            name,
+            ty,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
 }

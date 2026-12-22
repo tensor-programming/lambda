@@ -1,10 +1,6 @@
 (* Self-contained, axiom-free fixed-width WebAssembly bitvector library for Rocq/Coq.
    Models Wasm i32 and i64 values with exact two's-complement wrapping semantics
-   over modular integers in [0, 2^w).
-
-   Note: Trapping instructions (division/remainder by zero and INT_MIN / -1) are
-   not yet wrapped in a trap monad; their Z counterparts follow Coq's Z.quot/Z.rem/
-   Z.div/Z.modulo conventions. *)
+   over modular integers in [0, 2^w) and explicit trap propagation via WasmRes. *)
 
 From Coq Require Import ZArith Bool Lia Eqdep_dec.
 Open Scope Z_scope.
@@ -178,6 +174,25 @@ Definition i64_of_Z (x : Z) : WasmI64 := bv_of_Z 64%positive x.
 Definition wasm_bool (b : bool) : WasmI32 := if b then i32_of_Z 1 else i32_of_Z 0.
 Definition wasm_truth (v : WasmI32) : bool := negb (Z.eqb (bv_unsigned v) 0).
 
+(* Trap monad for partial WebAssembly operations *)
+Inductive Trap : Type :=
+  | TrapDivByZero
+  | TrapIntOverflow
+  | TrapUnreachable.
+
+Inductive WasmRes (A : Type) : Type :=
+  | Ok (v : A)
+  | Err (t : Trap).
+
+Arguments Ok {A} _.
+Arguments Err {A} _.
+
+Definition wasm_bind {A B : Type} (m : WasmRes A) (k : A -> WasmRes B) : WasmRes B :=
+  match m with
+  | Ok v => k v
+  | Err t => Err t
+  end.
+
 (* Arithmetic operations *)
 Definition bv_add {w : positive} (a b : bv w) : bv w :=
   bv_of_Z w (bv_unsigned a + bv_unsigned b).
@@ -188,17 +203,22 @@ Definition bv_sub {w : positive} (a b : bv w) : bv w :=
 Definition bv_mul {w : positive} (a b : bv w) : bv w :=
   bv_of_Z w (bv_unsigned a * bv_unsigned b).
 
-Definition bv_div_s {w : positive} (a b : bv w) : bv w :=
-  bv_of_Z w (Z.quot (bv_signed a) (bv_signed b)).
+Definition bv_div_s {w : positive} (a b : bv w) : WasmRes (bv w) :=
+  if bv_unsigned b =? 0 then Err TrapDivByZero
+  else if (bv_signed a =? -half_modulus w) && (bv_signed b =? -1) then Err TrapIntOverflow
+  else Ok (bv_of_Z w (Z.quot (bv_signed a) (bv_signed b))).
 
-Definition bv_rem_s {w : positive} (a b : bv w) : bv w :=
-  bv_of_Z w (Z.rem (bv_signed a) (bv_signed b)).
+Definition bv_rem_s {w : positive} (a b : bv w) : WasmRes (bv w) :=
+  if bv_unsigned b =? 0 then Err TrapDivByZero
+  else Ok (bv_of_Z w (Z.rem (bv_signed a) (bv_signed b))).
 
-Definition bv_div_u {w : positive} (a b : bv w) : bv w :=
-  bv_of_Z w (Z.div (bv_unsigned a) (bv_unsigned b)).
+Definition bv_div_u {w : positive} (a b : bv w) : WasmRes (bv w) :=
+  if bv_unsigned b =? 0 then Err TrapDivByZero
+  else Ok (bv_of_Z w (Z.div (bv_unsigned a) (bv_unsigned b))).
 
-Definition bv_rem_u {w : positive} (a b : bv w) : bv w :=
-  bv_of_Z w (Z.modulo (bv_unsigned a) (bv_unsigned b)).
+Definition bv_rem_u {w : positive} (a b : bv w) : WasmRes (bv w) :=
+  if bv_unsigned b =? 0 then Err TrapDivByZero
+  else Ok (bv_of_Z w (Z.modulo (bv_unsigned a) (bv_unsigned b))).
 
 (* Bitwise operations *)
 Definition bv_and {w : positive} (a b : bv w) : bv w :=
@@ -210,7 +230,7 @@ Definition bv_or {w : positive} (a b : bv w) : bv w :=
 Definition bv_xor {w : positive} (a b : bv w) : bv w :=
   bv_of_Z w (Z.lxor (bv_unsigned a) (bv_unsigned b)).
 
-(* Shift operations (shift count reduced modulo bit width per Wasm spec) *)
+(* Shift and rotate operations (count reduced modulo bit width per Wasm spec) *)
 Definition bv_shl {w : positive} (a b : bv w) : bv w :=
   bv_of_Z w (Z.shiftl (bv_unsigned a) (bv_unsigned b mod Z.pos w)).
 
@@ -219,6 +239,77 @@ Definition bv_shr_u {w : positive} (a b : bv w) : bv w :=
 
 Definition bv_shr_s {w : positive} (a b : bv w) : bv w :=
   bv_of_Z w (Z.shiftr (bv_signed a) (bv_unsigned b mod Z.pos w)).
+
+Definition bv_rotl {w : positive} (a b : bv w) : bv w :=
+  let k := bv_unsigned b mod Z.pos w in
+  bv_of_Z w (Z.lor (Z.shiftl (bv_unsigned a) k)
+                   (Z.shiftr (bv_unsigned a) (Z.pos w - k))).
+
+Definition bv_rotr {w : positive} (a b : bv w) : bv w :=
+  let k := bv_unsigned b mod Z.pos w in
+  bv_of_Z w (Z.lor (Z.shiftr (bv_unsigned a) k)
+                   (Z.shiftl (bv_unsigned a) (Z.pos w - k))).
+
+(* Structural-recursion bit counts *)
+Fixpoint clz_aux (n : nat) (x : Z) : Z :=
+  match n with
+  | O => 0
+  | S n' =>
+    if Z.testbit x (Z.of_nat n') then 0
+    else 1 + clz_aux n' x
+  end.
+
+Definition bv_clz {w : positive} (a : bv w) : bv w :=
+  bv_of_Z w (clz_aux (Pos.to_nat w) (bv_unsigned a)).
+
+Fixpoint ctz_aux (n : nat) (i : Z) (x : Z) : Z :=
+  match n with
+  | O => 0
+  | S n' =>
+    if Z.testbit x i then 0
+    else 1 + ctz_aux n' (i + 1) x
+  end.
+
+Definition bv_ctz {w : positive} (a : bv w) : bv w :=
+  bv_of_Z w (ctz_aux (Pos.to_nat w) 0 (bv_unsigned a)).
+
+Fixpoint popcnt_aux (n : nat) (i : Z) (x : Z) : Z :=
+  match n with
+  | O => 0
+  | S n' =>
+    (if Z.testbit x i then 1 else 0) + popcnt_aux n' (i + 1) x
+  end.
+
+Definition bv_popcnt {w : positive} (a : bv w) : bv w :=
+  bv_of_Z w (popcnt_aux (Pos.to_nat w) 0 (bv_unsigned a)).
+
+(* Integer conversions and sign extensions *)
+Definition i32_wrap_i64 (x : WasmI64) : WasmI32 :=
+  i32_of_Z (bv_unsigned x).
+
+Definition i64_extend_i32_s (x : WasmI32) : WasmI64 :=
+  i64_of_Z (bv_signed x).
+
+Definition i64_extend_i32_u (x : WasmI32) : WasmI64 :=
+  i64_of_Z (bv_unsigned x).
+
+Definition bv_sign_extend {w : positive} (src_w : positive) (x : bv w) : bv w :=
+  bv_of_Z w (bv_signed (bv_of_Z src_w (bv_unsigned x))).
+
+Definition i32_extend8_s (x : WasmI32) : WasmI32 :=
+  bv_sign_extend 8%positive x.
+
+Definition i32_extend16_s (x : WasmI32) : WasmI32 :=
+  bv_sign_extend 16%positive x.
+
+Definition i64_extend8_s (x : WasmI64) : WasmI64 :=
+  bv_sign_extend 8%positive x.
+
+Definition i64_extend16_s (x : WasmI64) : WasmI64 :=
+  bv_sign_extend 16%positive x.
+
+Definition i64_extend32_s (x : WasmI64) : WasmI64 :=
+  bv_sign_extend 32%positive x.
 
 (* Comparisons returning WasmI32 (0 or 1) *)
 Definition bv_eq {w : positive} (a b : bv w) : WasmI32 :=
@@ -317,4 +408,133 @@ Lemma wasm_truth_wasm_bool : forall b : bool,
   wasm_truth (wasm_bool b) = b.
 Proof.
   intros []; reflexivity.
+Qed.
+
+(* Trap semantics lemmas *)
+Lemma bv_div_u_zero : forall {w : positive} (a b : bv w),
+  bv_unsigned b = 0 ->
+  bv_div_u a b = Err TrapDivByZero.
+Proof.
+  intros w a b Hb; unfold bv_div_u; rewrite Hb; reflexivity.
+Qed.
+
+Lemma bv_div_u_ok : forall {w : positive} (a b : bv w),
+  bv_unsigned b <> 0 ->
+  bv_div_u a b = Ok (bv_of_Z w (Z.div (bv_unsigned a) (bv_unsigned b))).
+Proof.
+  intros w a b Hb; unfold bv_div_u.
+  destruct (Z.eqb_spec (bv_unsigned b) 0); [contradiction | reflexivity].
+Qed.
+
+Lemma bv_rem_u_zero : forall {w : positive} (a b : bv w),
+  bv_unsigned b = 0 ->
+  bv_rem_u a b = Err TrapDivByZero.
+Proof.
+  intros w a b Hb; unfold bv_rem_u; rewrite Hb; reflexivity.
+Qed.
+
+Lemma bv_rem_u_ok : forall {w : positive} (a b : bv w),
+  bv_unsigned b <> 0 ->
+  bv_rem_u a b = Ok (bv_of_Z w (Z.modulo (bv_unsigned a) (bv_unsigned b))).
+Proof.
+  intros w a b Hb; unfold bv_rem_u.
+  destruct (Z.eqb_spec (bv_unsigned b) 0); [contradiction | reflexivity].
+Qed.
+
+Lemma bv_div_s_zero : forall {w : positive} (a b : bv w),
+  bv_unsigned b = 0 ->
+  bv_div_s a b = Err TrapDivByZero.
+Proof.
+  intros w a b Hb; unfold bv_div_s; rewrite Hb; reflexivity.
+Qed.
+
+Lemma bv_div_s_overflow : forall {w : positive} (a b : bv w),
+  bv_signed a = -half_modulus w ->
+  bv_signed b = -1 ->
+  bv_div_s a b = Err TrapIntOverflow.
+Proof.
+  intros w a b Ha Hb.
+  assert (Hb_nz : bv_unsigned b <> 0).
+  { intro Hz. apply bv_signed_eq_0_iff in Hz. lia. }
+  unfold bv_div_s.
+  destruct (Z.eqb_spec (bv_unsigned b) 0); [contradiction |].
+  rewrite Ha, Hb, !Z.eqb_refl.
+  reflexivity.
+Qed.
+
+Lemma bv_div_s_ok : forall {w : positive} (a b : bv w),
+  bv_unsigned b <> 0 ->
+  ~ (bv_signed a = -half_modulus w /\ bv_signed b = -1) ->
+  bv_div_s a b = Ok (bv_of_Z w (Z.quot (bv_signed a) (bv_signed b))).
+Proof.
+  intros w a b Hb Hov.
+  unfold bv_div_s.
+  destruct (Z.eqb_spec (bv_unsigned b) 0); [contradiction |].
+  destruct ((bv_signed a =? -half_modulus w) && (bv_signed b =? -1))%bool eqn:Hcond.
+  - apply andb_true_iff in Hcond as [H1 H2].
+    apply Z.eqb_eq in H1; apply Z.eqb_eq in H2.
+    exfalso; apply Hov; auto.
+  - reflexivity.
+Qed.
+
+Lemma bv_rem_s_zero : forall {w : positive} (a b : bv w),
+  bv_unsigned b = 0 ->
+  bv_rem_s a b = Err TrapDivByZero.
+Proof.
+  intros w a b Hb; unfold bv_rem_s; rewrite Hb; reflexivity.
+Qed.
+
+Lemma bv_rem_s_ok : forall {w : positive} (a b : bv w),
+  bv_unsigned b <> 0 ->
+  bv_rem_s a b = Ok (bv_of_Z w (Z.rem (bv_signed a) (bv_signed b))).
+Proof.
+  intros w a b Hb; unfold bv_rem_s.
+  destruct (Z.eqb_spec (bv_unsigned b) 0); [contradiction | reflexivity].
+Qed.
+
+(* Conversion roundtrip lemmas *)
+Lemma i64_extend_i32_u_unsigned : forall x : WasmI32,
+  bv_unsigned (i64_extend_i32_u x) = bv_unsigned x.
+Proof.
+  intro x; unfold i64_extend_i32_u, i64_of_Z.
+  apply bv_unsigned_of_Z_in_range.
+  pose proof (bv_unsigned_range x).
+  unfold modulus in *; simpl in *; lia.
+Qed.
+
+Lemma i64_extend_i32_s_signed : forall x : WasmI32,
+  bv_signed (i64_extend_i32_s x) = bv_signed x.
+Proof.
+  intro x; unfold i64_extend_i32_s, i64_of_Z.
+  apply bv_signed_of_Z_in_range.
+  pose proof (bv_signed_range x).
+  unfold half_modulus in *; simpl in *; lia.
+Qed.
+
+Lemma i32_wrap_i64_extend_u : forall x : WasmI32,
+  i32_wrap_i64 (i64_extend_i32_u x) = x.
+Proof.
+  intro x; apply bv_eq_iff.
+  unfold i32_wrap_i64, i32_of_Z.
+  rewrite i64_extend_i32_u_unsigned.
+  apply bv_unsigned_of_Z_in_range.
+  exact (bv_unsigned_range x).
+Qed.
+
+Lemma i32_wrap_i64_extend_s : forall x : WasmI32,
+  i32_wrap_i64 (i64_extend_i32_s x) = x.
+Proof.
+  intro x; apply bv_eq_iff.
+  unfold i32_wrap_i64, i32_of_Z, i64_extend_i32_s, i64_of_Z.
+  rewrite !bv_unsigned_of_Z.
+  pose proof (modulus_pos 32%positive) as Hm32.
+  pose proof (modulus_pos 64%positive) as Hm64.
+  assert (Hpow : modulus 64%positive = modulus 32%positive * modulus 32%positive).
+  { unfold modulus; simpl; reflexivity. }
+  rewrite (Z.mod_eq (bv_signed x) (modulus 64%positive)) by lia.
+  replace (bv_signed x - modulus 64%positive * (bv_signed x / modulus 64%positive))
+     with (bv_signed x + (- (modulus 32%positive * (bv_signed x / modulus 64%positive))) * modulus 32%positive)
+       by (rewrite Hpow; ring).
+  rewrite Z.mod_add by lia.
+  apply bv_signed_mod_eq.
 Qed.

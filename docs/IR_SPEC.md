@@ -37,8 +37,10 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 
 - `(struct Name (field ty) ...)` — lifted from a WasmGC `struct` type with immutable value/ref fields.
 - `(effect mod/name ((p0 ty) ...) ret)` — lifted from a Wasm function import `(import "mod" "name" (func ...))`.
-- `(def name ((p ty) ...) ret expr)` — pure function (`uses_effects = false`).
-- `(def-eff name ((p ty) ...) ret expr)` — effectful function (`uses_effects = true`); receives `(eff : Effects)` when emitted to Lean 4 or Rocq/Coq.
+- `(def name ((p ty) ...) ret expr)` — pure non-trapping function (`uses_effects = false`, `can_trap = false`).
+- `(def-eff name ((p ty) ...) ret expr)` — effectful non-trapping function (`uses_effects = true`, `can_trap = false`); receives `(eff : Effects)` in Lean 4 / Rocq.
+- `(def-trap name ((p ty) ...) (res ret) expr)` — pure trapping function (`uses_effects = false`, `can_trap = true`); returns `WasmRes ret` in Rocq.
+- `(def-eff-trap name ((p ty) ...) (res ret) expr)` — effectful trapping function (`uses_effects = true`, `can_trap = true`).
 - `(export "export_name" internal_name)` — records exported function mappings.
 
 ## Expressions (`Expr`)
@@ -48,8 +50,11 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Integer literal | `(i32.const n)` / `(i64.const n)` | Stores source width (`IntWidth`) and signed `i64` value |
 | Variable | `name` | Parameter or `let`-bound local |
 | Let binding | `(let (name ty) value body)` | Immutable ANF binding preserving evaluation order |
-| Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, eq, ne, lt_s, le_s, gt_s, ge_s, lt_u, le_u, gt_u, ge_u}` |
-| Unary op | `(<w>.eqz operand)` | Produces `i32` (`1` if `operand == 0`, else `0`) |
+| Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr, eq, ne, lt_s, le_s, gt_s, ge_s, lt_u, le_u, gt_u, ge_u}` |
+| Unary op | `(<op> operand)` | `eqz`, `clz`, `ctz`, `popcnt`, `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `extend8_s`, `extend16_s`, `i64.extend32_s` |
+| Trap | `(trap unreachable)` | Explicit runtime trap inside `WasmRes` |
+| Ok | `(ok expr)` | Pure value lifted into `WasmRes` |
+| Try-let | `(try-let (name ty) value body)` | Monadic bind (`wasm_bind value (fun name : ty => body)`) |
 | Conditional | `(if (result ty) cond then else)` | Branch taken when `cond != 0`; also used to lift `select` |
 | Struct construct | `(struct.new Name f0 f1 ...)` | Fields in declaration order |
 | Struct read | `(struct.get Name.field target)` | Named field projection |
@@ -79,9 +84,13 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | `(struct S (f ty) ...)` | `structure S where f : ty` | `Record S := mk_S { f : ty; }.` |
 | `(effect m/e (p...) ret)` | field `e : p -> ... -> ret` on `structure Effects` | field `e : p -> ... -> ret;` on `Record Effects` |
 | `add` / `sub` / `mul` | `+` / `-` / `*` | `bv_add` / `bv_sub` / `bv_mul` |
-| `div_s` / `div_u` / `rem_s` / `rem_u` | `Int.tdiv` / `Int.ediv` / `Int.tmod` / `Int.emod` | `bv_div_s` / `bv_div_u` / `bv_rem_s` / `bv_rem_u` |
+| `div_s` / `div_u` / `rem_s` / `rem_u` | `Int.tdiv` / `Int.ediv` / `Int.tmod` / `Int.emod` | `bv_div_s` / `bv_div_u` / `bv_rem_s` / `bv_rem_u` (returning `WasmRes`) |
 | `and` / `or` / `xor` | `wasmAnd` / `wasmOr` / `wasmXor` | `bv_and` / `bv_or` / `bv_xor` |
-| `shl` / `shr_s` / `shr_u` | `wasmShl` / `wasmShrS` / `wasmShrU` | `bv_shl` / `bv_shr_s` / `bv_shr_u` |
+| `shl` / `shr_s` / `shr_u` / `rotl` / `rotr` | `wasmShl` / `wasmShrS` / `wasmShrU` / `wasmRotl` / `wasmRotr` | `bv_shl` / `bv_shr_s` / `bv_shr_u` / `bv_rotl` / `bv_rotr` |
+| `clz` / `ctz` / `popcnt` | `wasmClz` / `wasmCtz` / `wasmPopcnt` | `bv_clz` / `bv_ctz` / `bv_popcnt` |
+| `wrap_i64` / `extend_i32_s` / `extend_i32_u` | `wasmWrapI64` / `wasmExtendI32S` / `wasmExtendI32U` | `i32_wrap_i64` / `i64_extend_i32_s` / `i64_extend_i32_u` |
+| `extend8_s` / `extend16_s` / `extend32_s` | `wasmExtend8S` / `wasmExtend16S` / `wasmExtend32S` | `i32_extend8_s` / `i32_extend16_s` / `i64_extend8_s` / `i64_extend16_s` / `i64_extend32_s` |
+| `(trap unreachable)` / `(ok e)` / `(try-let ...)` | `Except.error Trap.unreachable` / `Except.ok e` / `let x <- v` | `(Err TrapUnreachable)` / `(Ok e)` / `(wasm_bind v (fun x : ty => b))` |
 | `eq` / `ne` | `wasmBool (a == b)` / `wasmBool (a != b)` | `bv_eq` / `bv_ne` |
 | `lt_s` / `le_s` / `gt_s` / `ge_s` | `wasmBool (a < b)` etc. | `bv_lt_s` / `bv_le_s` / `bv_gt_s` / `bv_ge_s` |
 | `lt_u` / `le_u` / `gt_u` / `ge_u` | `wasmBool (a < b)` etc. (placeholder) | `bv_lt_u` / `bv_le_u` / `bv_gt_u` / `bv_ge_u` |
