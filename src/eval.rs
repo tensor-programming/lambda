@@ -1,0 +1,660 @@
+//! Pure-Rust exact WebAssembly-semantics evaluator for the typed IR.
+//!
+//! Used for differential testing against real WebAssembly engines (e.g., V8/Node)
+//! and against the generated Rocq/Coq formalization (`WasmBV.v`).
+
+use std::collections::HashMap;
+
+use thiserror::Error;
+
+use crate::ir::{BinOp, Expr, IntWidth, Module, TrapKind, UnOp};
+
+/// Runtime value produced by evaluating an IR expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// 32-bit WebAssembly integer (interpreted as signed or unsigned bit pattern).
+    I32(i32),
+    /// 64-bit WebAssembly integer (interpreted as signed or unsigned bit pattern).
+    I64(i64),
+    /// Boolean value.
+    Bool(bool),
+    /// Unit value.
+    Unit,
+    /// Immutable WasmGC struct instance.
+    Struct {
+        /// Struct type name.
+        name: String,
+        /// Ordered `(field_name, value)` pairs.
+        fields: Vec<(String, Value)>,
+    },
+}
+
+/// WebAssembly runtime trap raised during evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EvalTrap {
+    /// Integer division or remainder by zero.
+    DivByZero,
+    /// Signed integer division overflow (`INT_MIN / -1`).
+    IntOverflow,
+    /// Explicit `unreachable` instruction.
+    Unreachable,
+    /// Fuel exhausted in a loop or recursive function.
+    OutOfFuel,
+}
+
+/// Default fuel used by [`eval_pure`] and [`eval_with_effects`].
+pub const DEFAULT_FUEL: usize = 10_000;
+
+/// Error returned by [`eval_pure`] or [`eval_with_effects`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EvalError {
+    /// The evaluated WebAssembly code trapped.
+    #[error("wasm trap: {0:?}")]
+    Trap(EvalTrap),
+
+    /// Requested function does not exist in the module.
+    #[error("unknown function '{0}'")]
+    UnknownFunction(String),
+
+    /// Encountered an effect call without a handler.
+    #[error("unhandled effect '{0}'")]
+    UnhandledEffect(String),
+
+    /// Value did not match the expected runtime type.
+    #[error("type mismatch: {0}")]
+    TypeMismatch(String),
+
+    /// Variable or continuation was not bound in scope.
+    #[error("unbound identifier '{0}'")]
+    UnboundVar(String),
+}
+
+/// Evaluates a pure (non-effectful) function in `module`.
+///
+/// # Errors
+/// Returns [`EvalError::Trap`] if the function traps, [`EvalError::UnhandledEffect`]
+/// if it attempts a host effect, or another [`EvalError`] variant on invalid state.
+pub fn eval_pure(module: &Module, func_name: &str, args: &[Value]) -> Result<Value, EvalError> {
+    eval_with_effects_and_fuel(module, func_name, args, DEFAULT_FUEL, &mut |name, _| {
+        Err(EvalError::UnhandledEffect(name.to_string()))
+    })
+}
+
+/// Evaluates a pure (non-effectful) function in `module` with an explicit fuel bound.
+///
+/// # Errors
+/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps.
+pub fn eval_pure_with_fuel(
+    module: &Module,
+    func_name: &str,
+    args: &[Value],
+    fuel: usize,
+) -> Result<Value, EvalError> {
+    eval_with_effects_and_fuel(module, func_name, args, fuel, &mut |name, _| {
+        Err(EvalError::UnhandledEffect(name.to_string()))
+    })
+}
+
+/// Evaluates a function in `module`, dispatching imported host effects to `on_effect`.
+///
+/// # Errors
+/// Returns [`EvalError::Trap`] if the function traps, or propagates errors from `on_effect`.
+pub fn eval_with_effects<F>(
+    module: &Module,
+    func_name: &str,
+    args: &[Value],
+    on_effect: &mut F,
+) -> Result<Value, EvalError>
+where
+    F: FnMut(&str, &[Value]) -> Result<Value, EvalError>,
+{
+    eval_with_effects_and_fuel(module, func_name, args, DEFAULT_FUEL, on_effect)
+}
+
+/// Evaluates a function in `module` with explicit fuel and effect handler.
+///
+/// # Errors
+/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps.
+pub fn eval_with_effects_and_fuel<F>(
+    module: &Module,
+    func_name: &str,
+    args: &[Value],
+    fuel: usize,
+    on_effect: &mut F,
+) -> Result<Value, EvalError>
+where
+    F: FnMut(&str, &[Value]) -> Result<Value, EvalError>,
+{
+    let mut env = EvalEnv {
+        module,
+        on_effect,
+    };
+    env.call_func(func_name, args, fuel)
+}
+
+#[derive(Clone)]
+struct ContClosure<'a> {
+    params: Vec<String>,
+    body: &'a Expr,
+    captured_vars: HashMap<String, Value>,
+    captured_conts: HashMap<String, ContClosure<'a>>,
+    captured_loops: HashMap<String, LoopClosure<'a>>,
+}
+
+#[derive(Clone)]
+struct LoopClosure<'a> {
+    name: String,
+    params: Vec<String>,
+    body: &'a Expr,
+    captured_vars: HashMap<String, Value>,
+    captured_conts: HashMap<String, ContClosure<'a>>,
+    captured_loops: HashMap<String, LoopClosure<'a>>,
+}
+
+struct EvalEnv<'m, 'f, F> {
+    module: &'m Module,
+    on_effect: &'f mut F,
+}
+
+impl<'m, F> EvalEnv<'m, '_, F>
+where
+    F: FnMut(&str, &[Value]) -> Result<Value, EvalError>,
+{
+    fn call_func(
+        &mut self,
+        func_name: &str,
+        args: &[Value],
+        fuel: usize,
+    ) -> Result<Value, EvalError> {
+        let func = self
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == func_name)
+            .ok_or_else(|| EvalError::UnknownFunction(func_name.to_string()))?;
+        if func.params.len() != args.len() {
+            return Err(EvalError::TypeMismatch(format!(
+                "function '{func_name}' expects {} args, got {}",
+                func.params.len(),
+                args.len()
+            )));
+        }
+        let next_fuel = if func.is_recursive {
+            if fuel == 0 {
+                return Err(EvalError::Trap(EvalTrap::OutOfFuel));
+            }
+            fuel - 1
+        } else {
+            fuel
+        };
+        let mut vars = HashMap::with_capacity(func.params.len());
+        for ((pname, _), val) in func.params.iter().zip(args) {
+            vars.insert(pname.clone(), val.clone());
+        }
+        let conts = HashMap::new();
+        let loops = HashMap::new();
+        self.eval_expr(&func.body, &vars, &conts, &loops, next_fuel, next_fuel)
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &'m Expr,
+        vars: &HashMap<String, Value>,
+        conts: &HashMap<String, ContClosure<'m>>,
+        loops: &HashMap<String, LoopClosure<'m>>,
+        fuel: usize,
+        rec_fuel: usize,
+    ) -> Result<Value, EvalError> {
+        match expr {
+            Expr::IntLit { width, value } => Ok(match width {
+                IntWidth::I32 => Value::I32(*value as i32),
+                IntWidth::I64 => Value::I64(*value),
+            }),
+            Expr::Unit => Ok(Value::Unit),
+            Expr::Var(name) => vars
+                .get(name)
+                .cloned()
+                .ok_or_else(|| EvalError::UnboundVar(name.clone())),
+            Expr::Let {
+                name, value, body, ..
+            }
+            | Expr::TryLet {
+                name, value, body, ..
+            } => {
+                let v = self.eval_expr(value, vars, conts, loops, fuel, rec_fuel)?;
+                let mut next = vars.clone();
+                next.insert(name.clone(), v);
+                self.eval_expr(body, &next, conts, loops, fuel, rec_fuel)
+            }
+            Expr::Ok(inner) => self.eval_expr(inner, vars, conts, loops, fuel, rec_fuel),
+            Expr::Trap { kind, .. } => match kind {
+                TrapKind::Unreachable => Err(EvalError::Trap(EvalTrap::Unreachable)),
+                TrapKind::OutOfFuel => Err(EvalError::Trap(EvalTrap::OutOfFuel)),
+            },
+            Expr::BinOp {
+                op,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let l = self.eval_expr(lhs, vars, conts, loops, fuel, rec_fuel)?;
+                let r = self.eval_expr(rhs, vars, conts, loops, fuel, rec_fuel)?;
+                eval_binop(*op, *width, l, r)
+            }
+            Expr::UnOp { op, operand } => {
+                let v = self.eval_expr(operand, vars, conts, loops, fuel, rec_fuel)?;
+                eval_unop(*op, v)
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let c = as_i32(self.eval_expr(cond, vars, conts, loops, fuel, rec_fuel)?)?;
+                if c != 0 {
+                    self.eval_expr(then_branch, vars, conts, loops, fuel, rec_fuel)
+                } else {
+                    self.eval_expr(else_branch, vars, conts, loops, fuel, rec_fuel)
+                }
+            }
+            Expr::Switch {
+                scrutinee,
+                cases,
+                default,
+                ..
+            } => {
+                let idx = as_i32(self.eval_expr(scrutinee, vars, conts, loops, fuel, rec_fuel)?)?
+                    as u32 as usize;
+                let branch = cases.get(idx).map_or(default.as_ref(), |c| c);
+                self.eval_expr(branch, vars, conts, loops, fuel, rec_fuel)
+            }
+            Expr::LetFun {
+                name,
+                params,
+                fun_body,
+                body,
+                ..
+            } => {
+                let closure = ContClosure {
+                    params: params.iter().map(|(n, _)| n.clone()).collect(),
+                    body: fun_body,
+                    captured_vars: vars.clone(),
+                    captured_conts: conts.clone(),
+                    captured_loops: loops.clone(),
+                };
+                let mut next_conts = conts.clone();
+                next_conts.insert(name.clone(), closure);
+                self.eval_expr(body, vars, &next_conts, loops, fuel, rec_fuel)
+            }
+            Expr::CallCont { cont, args } => {
+                let closure = conts
+                    .get(cont)
+                    .cloned()
+                    .ok_or_else(|| EvalError::UnboundVar(cont.clone()))?;
+                if closure.params.len() != args.len() {
+                    return Err(EvalError::TypeMismatch(format!(
+                        "continuation '{cont}' expects {} args, got {}",
+                        closure.params.len(),
+                        args.len()
+                    )));
+                }
+                let mut c_vars = closure.captured_vars;
+                for (pname, arg) in closure.params.iter().zip(args) {
+                    c_vars.insert(
+                        pname.clone(),
+                        self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?,
+                    );
+                }
+                self.eval_expr(
+                    closure.body,
+                    &c_vars,
+                    &closure.captured_conts,
+                    &closure.captured_loops,
+                    fuel,
+                    rec_fuel,
+                )
+            }
+            Expr::LetFix {
+                name,
+                params,
+                loop_body,
+                body,
+                ..
+            } => {
+                let closure = LoopClosure {
+                    name: name.clone(),
+                    params: params.iter().map(|(n, _)| n.clone()).collect(),
+                    body: loop_body,
+                    captured_vars: vars.clone(),
+                    captured_conts: conts.clone(),
+                    captured_loops: loops.clone(),
+                };
+                let mut next_loops = loops.clone();
+                next_loops.insert(name.clone(), closure);
+                self.eval_expr(body, vars, conts, &next_loops, fuel, rec_fuel)
+            }
+            Expr::CallLoop { loop_name, args } => {
+                if fuel == 0 {
+                    return Err(EvalError::Trap(EvalTrap::OutOfFuel));
+                }
+                let closure = loops
+                    .get(loop_name)
+                    .cloned()
+                    .ok_or_else(|| EvalError::UnboundVar(loop_name.clone()))?;
+                if closure.params.len() != args.len() {
+                    return Err(EvalError::TypeMismatch(format!(
+                        "loop '{loop_name}' expects {} args, got {}",
+                        closure.params.len(),
+                        args.len()
+                    )));
+                }
+                let mut l_vars = closure.captured_vars;
+                for (pname, arg) in closure.params.iter().zip(args) {
+                    l_vars.insert(
+                        pname.clone(),
+                        self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?,
+                    );
+                }
+                let mut l_loops = closure.captured_loops;
+                l_loops.insert(closure.name.clone(), loops[loop_name].clone());
+                self.eval_expr(
+                    closure.body,
+                    &l_vars,
+                    &closure.captured_conts,
+                    &l_loops,
+                    fuel - 1,
+                    rec_fuel,
+                )
+            }
+            Expr::StructNew {
+                struct_name,
+                fields,
+            } => {
+                let sdef = self
+                    .module
+                    .structs
+                    .iter()
+                    .find(|s| s.name == *struct_name)
+                    .ok_or_else(|| {
+                        EvalError::TypeMismatch(format!("unknown struct '{struct_name}'"))
+                    })?;
+                let mut out = Vec::with_capacity(fields.len());
+                for (fdef, fexpr) in sdef.fields.iter().zip(fields) {
+                    out.push((
+                        fdef.name.clone(),
+                        self.eval_expr(fexpr, vars, conts, loops, fuel, rec_fuel)?,
+                    ));
+                }
+                Ok(Value::Struct {
+                    name: struct_name.clone(),
+                    fields: out,
+                })
+            }
+            Expr::StructGet {
+                struct_name,
+                field_name,
+                target,
+            } => match self.eval_expr(target, vars, conts, loops, fuel, rec_fuel)? {
+                Value::Struct { name, fields } if name == *struct_name => fields
+                    .into_iter()
+                    .find_map(|(n, v)| (n == *field_name).then_some(v))
+                    .ok_or_else(|| {
+                        EvalError::TypeMismatch(format!(
+                            "unknown field '{field_name}' on '{struct_name}'"
+                        ))
+                    }),
+                other => Err(EvalError::TypeMismatch(format!(
+                    "expected struct '{struct_name}', got {other:?}"
+                ))),
+            },
+            Expr::Call { func, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for arg in args {
+                    vals.push(self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?);
+                }
+                self.call_func(func, &vals, rec_fuel)
+            }
+            Expr::EffectCall { effect, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for arg in args {
+                    vals.push(self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?);
+                }
+                (self.on_effect)(effect, &vals)
+            }
+        }
+    }
+}
+
+fn as_i32(v: Value) -> Result<i32, EvalError> {
+    match v {
+        Value::I32(n) => Ok(n),
+        other => Err(EvalError::TypeMismatch(format!("expected i32, got {other:?}"))),
+    }
+}
+
+fn as_i64(v: Value) -> Result<i64, EvalError> {
+    match v {
+        Value::I64(n) => Ok(n),
+        other => Err(EvalError::TypeMismatch(format!("expected i64, got {other:?}"))),
+    }
+}
+
+fn eval_binop(op: BinOp, width: IntWidth, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
+    match width {
+        IntWidth::I32 => {
+            let a = as_i32(lhs)?;
+            let b = as_i32(rhs)?;
+            let v = match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::DivS => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    if a == i32::MIN && b == -1 {
+                        return Err(EvalError::Trap(EvalTrap::IntOverflow));
+                    }
+                    a.wrapping_div(b)
+                }
+                BinOp::DivU => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    ((a as u32) / (b as u32)) as i32
+                }
+                BinOp::RemS => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    a.wrapping_rem(b)
+                }
+                BinOp::RemU => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    ((a as u32) % (b as u32)) as i32
+                }
+                BinOp::And => a & b,
+                BinOp::Or => a | b,
+                BinOp::Xor => a ^ b,
+                BinOp::Shl => a.wrapping_shl(b as u32),
+                BinOp::ShrS => a.wrapping_shr(b as u32),
+                BinOp::ShrU => ((a as u32).wrapping_shr(b as u32)) as i32,
+                BinOp::Rotl => a.rotate_left((b as u32) & 31),
+                BinOp::Rotr => a.rotate_right((b as u32) & 31),
+                BinOp::Eq => i32::from(a == b),
+                BinOp::Ne => i32::from(a != b),
+                BinOp::LtS => i32::from(a < b),
+                BinOp::LeS => i32::from(a <= b),
+                BinOp::GtS => i32::from(a > b),
+                BinOp::GeS => i32::from(a >= b),
+                BinOp::LtU => i32::from((a as u32) < (b as u32)),
+                BinOp::LeU => i32::from((a as u32) <= (b as u32)),
+                BinOp::GtU => i32::from((a as u32) > (b as u32)),
+                BinOp::GeU => i32::from((a as u32) >= (b as u32)),
+            };
+            Ok(Value::I32(v))
+        }
+        IntWidth::I64 => {
+            let a = as_i64(lhs)?;
+            let b = as_i64(rhs)?;
+            match op {
+                BinOp::Add => Ok(Value::I64(a.wrapping_add(b))),
+                BinOp::Sub => Ok(Value::I64(a.wrapping_sub(b))),
+                BinOp::Mul => Ok(Value::I64(a.wrapping_mul(b))),
+                BinOp::DivS => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    if a == i64::MIN && b == -1 {
+                        return Err(EvalError::Trap(EvalTrap::IntOverflow));
+                    }
+                    Ok(Value::I64(a.wrapping_div(b)))
+                }
+                BinOp::DivU => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    Ok(Value::I64(((a as u64) / (b as u64)) as i64))
+                }
+                BinOp::RemS => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    Ok(Value::I64(a.wrapping_rem(b)))
+                }
+                BinOp::RemU => {
+                    if b == 0 {
+                        return Err(EvalError::Trap(EvalTrap::DivByZero));
+                    }
+                    Ok(Value::I64(((a as u64) % (b as u64)) as i64))
+                }
+                BinOp::And => Ok(Value::I64(a & b)),
+                BinOp::Or => Ok(Value::I64(a | b)),
+                BinOp::Xor => Ok(Value::I64(a ^ b)),
+                BinOp::Shl => Ok(Value::I64(a.wrapping_shl(b as u32))),
+                BinOp::ShrS => Ok(Value::I64(a.wrapping_shr(b as u32))),
+                BinOp::ShrU => Ok(Value::I64(((a as u64).wrapping_shr(b as u32)) as i64)),
+                BinOp::Rotl => Ok(Value::I64(a.rotate_left((b as u32) & 63))),
+                BinOp::Rotr => Ok(Value::I64(a.rotate_right((b as u32) & 63))),
+                BinOp::Eq => Ok(Value::I32(i32::from(a == b))),
+                BinOp::Ne => Ok(Value::I32(i32::from(a != b))),
+                BinOp::LtS => Ok(Value::I32(i32::from(a < b))),
+                BinOp::LeS => Ok(Value::I32(i32::from(a <= b))),
+                BinOp::GtS => Ok(Value::I32(i32::from(a > b))),
+                BinOp::GeS => Ok(Value::I32(i32::from(a >= b))),
+                BinOp::LtU => Ok(Value::I32(i32::from((a as u64) < (b as u64)))),
+                BinOp::LeU => Ok(Value::I32(i32::from((a as u64) <= (b as u64)))),
+                BinOp::GtU => Ok(Value::I32(i32::from((a as u64) > (b as u64)))),
+                BinOp::GeU => Ok(Value::I32(i32::from((a as u64) >= (b as u64)))),
+            }
+        }
+    }
+}
+
+fn eval_unop(op: UnOp, operand: Value) -> Result<Value, EvalError> {
+    match op {
+        UnOp::Eqz(IntWidth::I32) => Ok(Value::I32(i32::from(as_i32(operand)? == 0))),
+        UnOp::Eqz(IntWidth::I64) => Ok(Value::I32(i32::from(as_i64(operand)? == 0))),
+        UnOp::Clz(IntWidth::I32) => Ok(Value::I32(as_i32(operand)?.leading_zeros() as i32)),
+        UnOp::Clz(IntWidth::I64) => Ok(Value::I64(as_i64(operand)?.leading_zeros() as i64)),
+        UnOp::Ctz(IntWidth::I32) => Ok(Value::I32(as_i32(operand)?.trailing_zeros() as i32)),
+        UnOp::Ctz(IntWidth::I64) => Ok(Value::I64(as_i64(operand)?.trailing_zeros() as i64)),
+        UnOp::Popcnt(IntWidth::I32) => Ok(Value::I32(as_i32(operand)?.count_ones() as i32)),
+        UnOp::Popcnt(IntWidth::I64) => Ok(Value::I64(as_i64(operand)?.count_ones() as i64)),
+        UnOp::WrapI64 => Ok(Value::I32(as_i64(operand)? as i32)),
+        UnOp::ExtendI32S => Ok(Value::I64(i64::from(as_i32(operand)?))),
+        UnOp::ExtendI32U => Ok(Value::I64(i64::from(as_i32(operand)? as u32))),
+        UnOp::Extend8S(IntWidth::I32) => Ok(Value::I32(i32::from(as_i32(operand)? as i8))),
+        UnOp::Extend16S(IntWidth::I32) => Ok(Value::I32(i32::from(as_i32(operand)? as i16))),
+        UnOp::Extend8S(IntWidth::I64) => Ok(Value::I64(i64::from(as_i64(operand)? as i8))),
+        UnOp::Extend16S(IntWidth::I64) => Ok(Value::I64(i64::from(as_i64(operand)? as i16))),
+        UnOp::Extend32S => Ok(Value::I64(i64::from(as_i64(operand)? as i32))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lift::lift_wat;
+
+    #[test]
+    fn evaluates_wrapping_shifts_rotates_and_traps() {
+        let m = lift_wat(include_str!("../examples/traps_and_conv.wat")).unwrap();
+        assert_eq!(
+            eval_pure(&m, "checked_div_s", &[Value::I32(10), Value::I32(0)]),
+            Err(EvalError::Trap(EvalTrap::DivByZero))
+        );
+        assert_eq!(
+            eval_pure(&m, "checked_div_s", &[Value::I32(i32::MIN), Value::I32(-1)]),
+            Err(EvalError::Trap(EvalTrap::IntOverflow))
+        );
+        assert_eq!(
+            eval_pure(&m, "checked_rem_s", &[Value::I32(i32::MIN), Value::I32(-1)]),
+            Ok(Value::I32(0))
+        );
+        assert_eq!(
+            eval_pure(&m, "rotl_i32", &[Value::I32(i32::MIN), Value::I32(1)]),
+            Ok(Value::I32(1))
+        );
+        assert_eq!(
+            eval_pure(&m, "rotr_i32", &[Value::I32(1), Value::I32(1)]),
+            Ok(Value::I32(i32::MIN))
+        );
+        assert_eq!(
+            eval_pure(&m, "clz_i32", &[Value::I32(1)]),
+            Ok(Value::I32(31))
+        );
+        assert_eq!(
+            eval_pure(&m, "ctz_i32", &[Value::I32(8)]),
+            Ok(Value::I32(3))
+        );
+        assert_eq!(
+            eval_pure(&m, "popcnt_i32", &[Value::I32(0xff)]),
+            Ok(Value::I32(8))
+        );
+        assert_eq!(
+            eval_pure(&m, "sign_ext8", &[Value::I32(0xff)]),
+            Ok(Value::I32(-1))
+        );
+        assert_eq!(
+            eval_pure(&m, "require_nonneg", &[Value::I32(-5)]),
+            Err(EvalError::Trap(EvalTrap::Unreachable))
+        );
+    }
+
+    #[test]
+    fn evaluates_control_flow_and_effects() {
+        let bank = lift_wat(include_str!("../examples/bank.wat")).unwrap();
+        let mut mock = |eff: &str, args: &[Value]| -> Result<Value, EvalError> {
+            match eff {
+                "load_account" => Ok(Value::Struct {
+                    name: "Account".to_string(),
+                    fields: vec![
+                        ("balance".to_string(), Value::I64(500)),
+                        ("active".to_string(), Value::I32(1)),
+                    ],
+                }),
+                "save_balance" => {
+                    assert_eq!(args.len(), 2);
+                    Ok(Value::I32(1))
+                }
+                other => Err(EvalError::UnhandledEffect(other.to_string())),
+            }
+        };
+        assert_eq!(
+            eval_with_effects(&bank, "withdraw", &[Value::I64(1), Value::I64(120)], &mut mock),
+            Ok(Value::I64(380))
+        );
+        assert_eq!(
+            eval_with_effects(&bank, "withdraw", &[Value::I64(1), Value::I64(999)], &mut mock),
+            Ok(Value::I64(-1))
+        );
+        assert!(matches!(
+            eval_pure(&bank, "withdraw", &[Value::I64(1), Value::I64(10)]),
+            Err(EvalError::UnhandledEffect(name)) if name == "load_account"
+        ));
+    }
+}

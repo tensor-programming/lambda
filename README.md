@@ -23,7 +23,7 @@ Source Language (Kotlin, Dart, OCaml, MoonBit, restricted Rust/TS, etc.)
         └──► Rocq / Coq        (src/emit/rocq.rs)   -> *.v
 ```
 
-See [docs/IR_SPEC.md](docs/IR_SPEC.md) for the IR grammar, effect propagation rules, and lowering table.
+See [docs/IR_SPEC.md](docs/IR_SPEC.md) for the IR grammar, effect propagation rules, and lowering table, and [docs/SELF_VALIDATION.md](docs/SELF_VALIDATION.md) for the IR type-checker, 3-way differential testing, and self-hosting viability notes.
 
 ## Quickstart & CLI Usage
 
@@ -120,9 +120,9 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 | **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u`, `rotl`, `rotr`, `clz`, `ctz`, `popcnt` (`i32`/`i64`) | Floats |
 | **Conversions**          | `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `i32.extend8_s`, `i32.extend16_s`, `i64.extend8_s`, `i64.extend16_s`, `i64.extend32_s` | Sign-reinterpret/float conversions |
 | **Comparisons**          | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`)                    | —                                                                                                                |
-| **Traps**                | `div_s`/`div_u`/`rem_s`/`rem_u`, `unreachable` (lowered into `WasmRes` monad only for functions that can trap)     | —                                                                                                                |
-| **Locals**               | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries, live-out local mutation across blocks/branches (via join-point CPS) | — |
-| **Control flow**         | `block`, `if`/`else`/`end`, `br`, `br_if`, `br_table`, `return`, `select`, `typed_select`, `nop`, `drop`, direct `call` | `loop`, `call_indirect` |
+| **Traps**                | `div_s`/`div_u`/`rem_s`/`rem_u`, `unreachable`, `out_of_fuel` (lowered into `WasmRes` monad only for functions that can trap/use fuel) | — |
+| **Locals**               | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries, live-out local mutation across blocks/branches/loops (via join-point CPS) | — |
+| **Control flow**         | `block`, `loop`, `if`/`else`/`end`, `br`, `br_if`, `br_table`, `return`, direct & mutual recursion (fuel-bounded `Fixpoint`), `select`, `typed_select`, `nop`, `drop`, direct `call` | `call_indirect` |
 | **WasmGC types**         | Immutable `struct`, `struct.new`, `struct.get`                                                                     | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
 | **Host boundary**        | Function imports lifted to `Effects`                                                                               | Non-function imports (memory, tables, globals)                                                                   |
 | **Memory & globals**     | None (pure value + WasmGC model)                                                                                   | Linear memory sections/loads/stores, global sections/ops                                                         |
@@ -150,10 +150,7 @@ Key prototype limitations to keep in mind:
 ### Phase 2: Control Flow & Termination
 - [x] Support structured `block`, `br`, `br_if`, `br_table`, and early `return` by lowering them to join-point continuations (`LetFun`/`CallCont`) with dead-continuation elimination and single-call inlining, keeping straight-line `if`/`else` in direct style.
 - [x] Support cross-branch local mutation by passing live-out mutated locals explicitly into join-point continuations.
-- [ ] Support `loop` and general recursion while preserving soundness in Lean 4 and Rocq/Coq (which require total terminating functions), via:
-  - structural folds/maps where recognizable,
-  - user-supplied termination measures (`decreasing_by` / `Program Fixpoint`), or
-  - an explicit bounded fuel parameter / partiality monad.
+- [x] Support `loop` (including nested loops) and direct/mutual recursion using explicit fuel-bounded `Fixpoint` / `let fix` definitions returning `WasmRes` (`TrapOutOfFuel` on exhaustion), so Rocq/Coq accepts every function as structurally terminating.
 
 ### Phase 3: Richer Types & Component Model (WIT)
 - Support WasmGC immutable `array` types, recursive type groups (`rec`), and subtyping / tagged unions (`variant`).
@@ -166,9 +163,22 @@ Key prototype limitations to keep in mind:
 - Add a Lean 4 companion proof (`examples/bank_proof.lean`) mirroring [examples/bank_proof.v](examples/bank_proof.v).
 
 ### Phase 5: 1-to-1 Soundness & Verification Infrastructure
-- Add differential / property-based testing that executes sample `.wasm` modules in Wasmtime and compares outputs against the generated Lean 4 and Rocq/Coq evaluators on randomized inputs.
-- Preserve source-span / debug-info mappings from `.wasm` (DWARF / custom sections) through the IR into comments/metadata in `.lean` and `.v` files.
-- Set up CI checks running `cargo test`, `cargo clippy`, `coqc`/`rocq`, `lean`, and differential tests automatically on every change.
+- [x] Automatic internal IR type-checker/self-validator ([src/check.rs](src/check.rs)) invoked at the end of `lift_wasm`.
+- [x] Three-way differential testing ([tests/differential.rs](tests/differential.rs)): compares real Wasm execution in V8 (`node`), the pure-Rust IR evaluator ([src/eval.rs](src/eval.rs)), and generated Rocq/Coq (`coqc` + `vm_compute`) across all four example modules.
+- [ ] Preserve source-span / debug-info mappings from `.wasm` (DWARF / custom sections) through the IR into comments/metadata in `.lean` and `.v` files.
+- [ ] Set up CI checks running `cargo test`, `cargo clippy`, `coqc`/`rocq`, `lean`, and differential tests automatically on every change.
+
+### Regenerating All Example Files
+
+Whenever the transpiler changes, regenerate every example output into `target/out/`:
+
+```sh
+cargo run -- examples/bank.wat --target all -o target/out
+cargo run -- examples/bv_ops.wat --target all -o target/out
+cargo run -- examples/traps_and_conv.wat --target all -o target/out
+cargo run -- examples/control_flow.wat --target all -o target/out
+cargo run -- examples/loops.wat --target all -o target/out
+```
 
 ### Phase 6: Real-World Language Frontends
 - Document and test end-to-end recipes compiling real languages into `lambda`'s supported subset:
@@ -179,6 +189,8 @@ Key prototype limitations to keep in mind:
 
 - [_CoqProject](_CoqProject) — Rocq/Coq loadpath configuration (`-Q rocq ""`, `-Q target/out ""`)
 - [rocq/WasmBV.v](rocq/WasmBV.v) — self-contained fixed-width 32/64-bit bitvector prelude
-- [src/](src/) — Rust lifter, typed IR, and S-expression / Lean 4 / Rocq emitters
-- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, and `control_flow_proof.v`
+- [src/](src/) — Rust lifter, IR self-validator (`check.rs`), exact IR evaluator (`eval.rs`), typed IR, and S-expression / Lean 4 / Rocq emitters
+- [tests/](tests/) — integration tests (`transpile.rs`) and 3-way V8/IR/Rocq differential tests (`differential.rs`)
+- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, `control_flow_proof.v`, `loops.wat`, and `loops_proof.v`
 - [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification
+- [docs/SELF_VALIDATION.md](docs/SELF_VALIDATION.md) — self-validation tiers and self-hosting viability analysis

@@ -213,6 +213,8 @@ impl UnOp {
 pub enum TrapKind {
     /// WebAssembly `unreachable` instruction.
     Unreachable,
+    /// Fuel exhausted in a loop or recursive function.
+    OutOfFuel,
 }
 
 /// Pure, strongly-typed functional expression.
@@ -337,6 +339,28 @@ pub enum Expr {
         /// Argument expressions.
         args: Vec<Expr>,
     },
+    /// Local fuel-bounded loop (`let fix name (fuel : nat) (p0 : T0) ... : WasmRes ret_ty := ... in body`).
+    LetFix {
+        /// Loop identifier.
+        name: String,
+        /// Decremented fuel variable name in scope inside `loop_body`.
+        fuel_param: String,
+        /// Loop-carried state parameters (always non-empty).
+        params: Vec<(String, Ty)>,
+        /// Unwrapped result type (loop always returns `WasmRes ret_ty`).
+        ret_ty: Ty,
+        /// Body of one loop iteration (runs under `S fuel_param`).
+        loop_body: Box<Expr>,
+        /// Continuation expression in which `name` is in scope.
+        body: Box<Expr>,
+    },
+    /// Jump into or back-edge to a local loop bound by [`Expr::LetFix`].
+    CallLoop {
+        /// Target loop identifier.
+        loop_name: String,
+        /// Loop-carried argument expressions.
+        args: Vec<Expr>,
+    },
     /// Multi-way integer dispatch lowered from `br_table`.
     Switch {
         /// Integer scrutinee expression.
@@ -365,6 +389,10 @@ pub struct FuncDef {
     pub uses_effects: bool,
     /// Whether this function can directly or transitively trap at runtime.
     pub can_trap: bool,
+    /// Whether this function requires a fuel parameter (loops, recursion, or transitive calls).
+    pub uses_fuel: bool,
+    /// Whether this function participates in a direct or mutual recursion cycle.
+    pub is_recursive: bool,
     /// Pure functional body (effects are explicit `EffectCall` nodes; traps use `TryLet`/`Ok`/`Trap`).
     pub body: Expr,
 }
@@ -401,4 +429,45 @@ pub fn sanitize_ident(raw: &str) -> String {
         out.push_str("_unnamed");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_ident_normalizes_invalid_chars_and_leading_digits() {
+        assert_eq!(sanitize_ident("can_withdraw"), "can_withdraw");
+        assert_eq!(sanitize_ident("db/load-account.v1"), "db_load_account_v1");
+        assert_eq!(sanitize_ident("0abc"), "_0abc");
+        assert_eq!(sanitize_ident(""), "_unnamed");
+    }
+
+    #[test]
+    fn binop_and_unop_metadata_is_exact() {
+        assert!(BinOp::DivS.can_trap());
+        assert!(BinOp::DivU.can_trap());
+        assert!(BinOp::RemS.can_trap());
+        assert!(BinOp::RemU.can_trap());
+        assert!(!BinOp::Add.can_trap());
+        assert!(!BinOp::Rotl.can_trap());
+
+        assert!(BinOp::LtU.is_comparison());
+        assert!(BinOp::GeS.is_comparison());
+        assert!(!BinOp::Shl.is_comparison());
+        assert_eq!(BinOp::LtU.result_ty(IntWidth::I64), Ty::I32);
+        assert_eq!(BinOp::Add.result_ty(IntWidth::I64), Ty::I64);
+
+        assert_eq!(UnOp::WrapI64.result_ty(), Ty::I32);
+        assert_eq!(UnOp::ExtendI32S.result_ty(), Ty::I64);
+        assert_eq!(UnOp::ExtendI32U.result_ty(), Ty::I64);
+        assert_eq!(UnOp::Extend32S.result_ty(), Ty::I64);
+        assert_eq!(UnOp::Clz(IntWidth::I32).result_ty(), Ty::I32);
+        assert_eq!(UnOp::Popcnt(IntWidth::I64).result_ty(), Ty::I64);
+
+        assert_eq!(Ty::I32.int_width(), Some(IntWidth::I32));
+        assert_eq!(Ty::I64.int_width(), Some(IntWidth::I64));
+        assert_eq!(Ty::Unit.int_width(), None);
+        assert_eq!(Ty::Struct("A".to_string()).int_width(), None);
+    }
 }

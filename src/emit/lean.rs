@@ -222,6 +222,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             indent(out, spaces);
             match kind {
                 TrapKind::Unreachable => out.push_str("(Except.error Trap.unreachable)"),
+                TrapKind::OutOfFuel => out.push_str("(Except.error Trap.outOfFuel)"),
             }
         }
         Expr::Ok(inner) => {
@@ -262,6 +263,33 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         Expr::CallCont { cont, args } => {
             indent(out, spaces);
             let _ = write!(out, "({}", sanitize_ident(cont));
+            for arg in args {
+                out.push(' ');
+                write_arg(out, arg, effectful);
+            }
+            out.push(')');
+        }
+        Expr::LetFix {
+            name,
+            fuel_param,
+            params,
+            ret_ty,
+            loop_body,
+            body,
+        } => {
+            indent(out, spaces);
+            let _ = write!(out, "let rec {} ({fuel_param} : Nat)", sanitize_ident(name));
+            for (pname, pty) in params {
+                let _ = write!(out, " ({} : {})", sanitize_ident(pname), ty_lean(pty));
+            }
+            let _ = writeln!(out, " : Except Trap {} :=", ty_lean(ret_ty));
+            write_expr(out, loop_body, effectful, spaces + 2);
+            let _ = writeln!(out);
+            write_expr(out, body, effectful, spaces);
+        }
+        Expr::CallLoop { loop_name, args } => {
+            indent(out, spaces);
+            let _ = write!(out, "({}", sanitize_ident(loop_name));
             for arg in args {
                 out.push(' ');
                 write_arg(out, arg, effectful);

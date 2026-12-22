@@ -4,6 +4,7 @@ const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
+const LOOPS_WAT: &str = include_str!("../examples/loops.wat");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -230,6 +231,49 @@ fn lifts_structured_control_flow_and_live_out_locals() {
     let bank = lift_wat(BANK_WAT).expect("bank.wat should lift cleanly");
     let bank_rocq = emit_rocq(&bank);
     assert!(!bank_rocq.contains("let k_"));
+}
+
+#[test]
+fn lifts_loops_direct_and_mutual_recursion() {
+    let module = lift_wat(LOOPS_WAT).expect("loops.wat should lift cleanly");
+
+    let func = |name: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"))
+    };
+
+    for name in [
+        "sum_to_n",
+        "first_ge_ten",
+        "nested_mul",
+        "fact",
+        "is_even",
+        "is_odd",
+        "fact_plus_one",
+    ] {
+        assert!(func(name).uses_fuel, "{name} should require fuel");
+        assert!(func(name).can_trap, "{name} should imply can_trap");
+    }
+
+    assert!(!func("sum_to_n").is_recursive);
+    assert!(!func("fact_plus_one").is_recursive);
+    assert!(func("fact").is_recursive);
+    assert!(func("is_even").is_recursive);
+    assert!(func("is_odd").is_recursive);
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("let fix loop_"));
+    assert!(rocq.contains("TrapOutOfFuel"));
+    assert!(rocq.contains("Fixpoint fact"));
+    assert!(rocq.contains("Fixpoint is_even"));
+    assert!(rocq.contains("with is_odd"));
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("(let-fix "));
+    assert!(sexp.contains("(jump-loop "));
 }
 
 #[test]
