@@ -1,4 +1,4 @@
-use lambda::{TranspileError, emit_lean, emit_rocq, emit_sexp, lift_wat};
+use lambda::{TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wat};
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
@@ -113,6 +113,16 @@ fn lifts_bitvec_unsigned_and_shift_ops() {
     assert!(sexp.contains("i32.lt_u"));
     assert!(sexp.contains("i32.shr_s"));
     assert!(sexp.contains("i32.shr_u"));
+}
+
+#[test]
+fn emits_standalone_rocq_without_external_import() {
+    let module = lift_wat(BANK_WAT).expect("bank.wat should lift cleanly");
+    let standalone = emit_rocq_standalone(&module);
+    assert!(standalone.contains("Record bv"));
+    assert!(standalone.contains("Definition can_withdraw"));
+    assert!(standalone.contains("Definition withdraw"));
+    assert!(!standalone.contains("Require Import WasmBV."));
 }
 
 #[test]

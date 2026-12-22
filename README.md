@@ -43,22 +43,47 @@ cargo run -- examples/bank.wat --target all -o target/out
 Supported CLI options:
 
 - `--target sexp|lean|rocq|all` (also accepts `coq` as an alias for `rocq`; defaults to `all`)
-- `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`, plus `WasmBV.v` when emitting Rocq; omits to print to stdout)
+- `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`; omits to print to stdout)
+- `--standalone` (inlines `rocq/WasmBV.v` into the generated `.v` file so it compiles with no `WasmBV.vos` or `_CoqProject`)
+- `--emit-prelude` (also writes `WasmBV.v` into `-o <dir>` for exporting outside this repository; omitted by default so it does not shadow `rocq/WasmBV.v` under `_CoqProject`)
 
-Verify the generated **Rocq / Coq** modules and formal proofs:
+This repository includes a root [_CoqProject](_CoqProject) mapping `-Q rocq ""` and `-Q target/out ""` so VsCoq, CoqIDE, `rocq compile`, and `coqc` resolve `WasmBV` and generated modules automatically.
+
+Verify the generated **Rocq 9 / VsCoq** modules and formal proofs:
 
 ```sh
-coqc -Q target/out "" target/out/WasmBV.v
-coqc -Q target/out "" target/out/bank.v
-coqc -Q target/out "" examples/bank_proof.v
+rocq compile -Q rocq "" -Q target/out "" rocq/WasmBV.v
+rocq compile -Q rocq "" -Q target/out "" target/out/bank.v
+rocq compile -Q rocq "" -Q target/out "" examples/bank_proof.v
+```
+
+For quick VsCoq checking (generating `.vos` files):
+
+```sh
+rocq compile -vos -Q rocq "" rocq/WasmBV.v
+```
+
+Or with **Coq 8.20**:
+
+```sh
+coqc -Q rocq "" -Q target/out "" rocq/WasmBV.v
+coqc -Q rocq "" -Q target/out "" target/out/bank.v
+coqc -Q rocq "" -Q target/out "" examples/bank_proof.v
+```
+
+To compile a single file with **no** `WasmBV.vos` or `_CoqProject`:
+
+```sh
+cargo run -- examples/bank.wat --target rocq --standalone -o target/out
+rocq compile target/out/bank.v   # or: coqc target/out/bank.v
 ```
 
 You can also run the fixed-width bitvector examples:
 
 ```sh
 cargo run -- examples/bv_ops.wat --target rocq -o target/out
-coqc -Q target/out "" target/out/bv_ops.v
-coqc -Q target/out "" examples/bv_proof.v
+rocq compile -Q rocq "" -Q target/out "" target/out/bv_ops.v
+rocq compile -Q rocq "" -Q target/out "" examples/bv_proof.v
 ```
 
 Verify the generated **Lean 4** module:
@@ -148,3 +173,11 @@ Key prototype limitations to keep in mind:
 - Document and test end-to-end recipes compiling real languages into `lambda`'s supported subset:
   - **WasmGC languages:** Kotlin, Dart, OCaml, MoonBit, Grain.
   - **Core Wasm languages:** strictly pure subsets of Rust, TypeScript/AssemblyScript, or C without linear memory allocation.
+
+## Project Layout
+
+- [_CoqProject](_CoqProject) — Rocq/Coq loadpath configuration (`-Q rocq ""`, `-Q target/out ""`)
+- [rocq/WasmBV.v](rocq/WasmBV.v) — self-contained fixed-width 32/64-bit bitvector prelude
+- [src/](src/) — Rust lifter, typed IR, and S-expression / Lean 4 / Rocq emitters
+- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, and `bv_proof.v`
+- [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification

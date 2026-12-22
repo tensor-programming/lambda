@@ -1,8 +1,14 @@
 (* Formal proofs exercising exact 32-bit WebAssembly bitvector semantics.
-   Run with:
-     coqc -Q target/out "" target/out/WasmBV.v
-     coqc -Q target/out "" target/out/bv_ops.v
-     coqc -Q target/out "" examples/bv_proof.v *)
+
+   Rocq 9:
+     rocq compile -Q rocq "" -Q target/out "" rocq/WasmBV.v
+     rocq compile -Q rocq "" -Q target/out "" target/out/bv_ops.v
+     rocq compile -Q rocq "" -Q target/out "" examples/bv_proof.v
+
+   Coq 8.20:
+     coqc -Q rocq "" -Q target/out "" rocq/WasmBV.v
+     coqc -Q rocq "" -Q target/out "" target/out/bv_ops.v
+     coqc -Q rocq "" -Q target/out "" examples/bv_proof.v *)
 
 From Coq Require Import ZArith.
 Require Import WasmBV bv_ops.

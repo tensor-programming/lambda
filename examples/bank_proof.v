@@ -1,9 +1,15 @@
 (* Formal verification proofs over the transpiled `bank` module
    using exact fixed-width 32-bit and 64-bit WebAssembly bitvectors (`WasmBV`).
-   Run with:
-     coqc -Q target/out "" target/out/WasmBV.v
-     coqc -Q target/out "" target/out/bank.v
-     coqc -Q target/out "" examples/bank_proof.v *)
+
+   Rocq 9:
+     rocq compile -Q rocq "" -Q target/out "" rocq/WasmBV.v
+     rocq compile -Q rocq "" -Q target/out "" target/out/bank.v
+     rocq compile -Q rocq "" -Q target/out "" examples/bank_proof.v
+
+   Coq 8.20:
+     coqc -Q rocq "" -Q target/out "" rocq/WasmBV.v
+     coqc -Q rocq "" -Q target/out "" target/out/bank.v
+     coqc -Q rocq "" -Q target/out "" examples/bank_proof.v *)
 
 From Coq Require Import ZArith Bool Lia.
 Require Import WasmBV bank.

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use lambda::{emit_lean, emit_rocq, emit_sexp, lift_wasm, lift_wat};
+use lambda::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wasm, lift_wat};
 
 enum Target {
     Sexp,
@@ -23,12 +23,17 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        return Err("usage: lambda <input.wat|input.wasm> [--target sexp|lean|rocq|all] [-o <out_dir>]".to_string());
+        return Err(
+            "usage: lambda <input.wat|input.wasm> [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
+                .to_string(),
+        );
     }
 
     let mut input: Option<PathBuf> = None;
     let mut target = Target::All;
     let mut out_dir: Option<PathBuf> = None;
+    let mut standalone = false;
+    let mut emit_prelude = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -43,7 +48,11 @@ fn run() -> Result<(), String> {
                     "lean" => Target::Lean,
                     "rocq" | "coq" => Target::Rocq,
                     "all" => Target::All,
-                    other => return Err(format!("unknown target '{other}' (expected sexp|lean|rocq|all)")),
+                    other => {
+                        return Err(format!(
+                            "unknown target '{other}' (expected sexp|lean|rocq|all)"
+                        ));
+                    }
                 };
             }
             "-o" | "--out-dir" => {
@@ -53,6 +62,8 @@ fn run() -> Result<(), String> {
                     .ok_or_else(|| "missing value for -o".to_string())?;
                 out_dir = Some(PathBuf::from(value));
             }
+            "--standalone" => standalone = true,
+            "--emit-prelude" => emit_prelude = true,
             other if input.is_none() => input = Some(PathBuf::from(other)),
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -78,17 +89,25 @@ fn run() -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("module");
 
+    let render_rocq = |m| {
+        if standalone {
+            emit_rocq_standalone(m)
+        } else {
+            emit_rocq(m)
+        }
+    };
+
     match (target, out_dir) {
         (Target::Sexp, None) => print!("{}", emit_sexp(&module)),
         (Target::Lean, None) => print!("{}", emit_lean(&module)),
-        (Target::Rocq, None) => print!("{}", emit_rocq(&module)),
+        (Target::Rocq, None) => print!("{}", render_rocq(&module)),
         (Target::All, None) => {
             println!(";; === S-expression IR ===");
             println!("{}", emit_sexp(&module));
             println!("-- === Lean 4 ===");
             println!("{}", emit_lean(&module));
             println!("(* === Rocq / Coq === *)");
-            println!("{}", emit_rocq(&module));
+            println!("{}", render_rocq(&module));
         }
         (t, Some(dir)) => {
             fs::create_dir_all(&dir)
@@ -100,8 +119,10 @@ fn run() -> Result<(), String> {
                 write_file(&dir, stem, "lean", &emit_lean(&module))?;
             }
             if matches!(t, Target::Rocq | Target::All) {
-                write_file(&dir, "WasmBV", "v", lambda::emit::rocq::ROCQ_PRELUDE)?;
-                write_file(&dir, stem, "v", &emit_rocq(&module))?;
+                if emit_prelude {
+                    write_file(&dir, "WasmBV", "v", lambda::emit::rocq::ROCQ_PRELUDE)?;
+                }
+                write_file(&dir, stem, "v", &render_rocq(&module))?;
             }
         }
     }

@@ -5,5 +5,5 @@ pub mod rocq;
 pub mod sexp;
 
 pub use lean::emit_lean;
-pub use rocq::emit_rocq;
+pub use rocq::{emit_rocq, emit_rocq_standalone};
 pub use sexp::emit_sexp;

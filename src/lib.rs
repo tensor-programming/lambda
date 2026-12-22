@@ -8,7 +8,7 @@ pub mod error;
 pub mod ir;
 pub mod lift;
 
-pub use emit::{emit_lean, emit_rocq, emit_sexp};
+pub use emit::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp};
 pub use error::TranspileError;
 pub use ir::Module;
 pub use lift::{lift_wasm, lift_wat};
