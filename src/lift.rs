@@ -223,19 +223,21 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
     }
 
     let mut functions = Vec::with_capacity(code_bodies.len());
+    let mut scopes = Vec::with_capacity(code_bodies.len());
     for (body, func_idx) in code_bodies
         .iter()
         .zip(ctx.local_func_indices.iter().copied())
     {
-        let func = lift_function(func_idx, body, &ctx)?;
-        functions.push(func);
+        let mut names = NameScope::new();
+        functions.push(lift_function(func_idx, body, &ctx, &mut names)?);
+        scopes.push(names);
     }
 
     propagate_effects(&mut functions);
     detect_recursion(&mut functions);
     propagate_fuel(&mut functions);
     propagate_traps(&mut functions);
-    lower_traps(&mut functions);
+    lower_traps(&mut functions, scopes);
 
     let module = Module {
         structs: ctx.structs,
@@ -1160,11 +1162,17 @@ fn fold_bindings(bindings: Vec<(String, Ty, Expr)>, tail: Expr) -> Expr {
     bindings
         .into_iter()
         .rev()
-        .fold(tail, |body, (name, ty, value)| Expr::Let {
-            name,
-            ty,
-            value: Box::new(value),
-            body: Box::new(body),
+        .fold(tail, |body, (name, ty, value)| {
+            // A tail call or trapping operation needs no identity binding.
+            if matches!(&body, Expr::Var(var) if *var == name) {
+                return value;
+            }
+            Expr::Let {
+                name,
+                ty,
+                value: Box::new(value),
+                body: Box::new(body),
+            }
         })
 }
 
@@ -1172,13 +1180,13 @@ fn lift_function(
     func_idx: u32,
     body: &wasmparser::FunctionBody<'_>,
     ctx: &ModuleContext,
+    names: &mut NameScope,
 ) -> Result<FuncDef, TranspileError> {
     let entry = ctx
         .all_funcs
         .get(func_idx as usize)
         .ok_or_else(|| TranspileError::InvalidIr(format!("unknown function {func_idx}")))?;
 
-    let mut param_scope = NameScope::new();
     let mut params = Vec::with_capacity(entry.sig.params.len());
     let mut locals = Vec::with_capacity(entry.sig.params.len());
     for (i, pty) in entry.sig.params.iter().enumerate() {
@@ -1188,7 +1196,7 @@ fn lift_function(
             .get(&(func_idx, i as u32))
             .cloned()
             .unwrap_or_else(|| format!("p{i}"));
-        let pname = param_scope.fresh_unique(&raw_pname);
+        let pname = names.fresh_unique(&raw_pname);
         params.push((pname.clone(), pty.clone()));
         locals.push((Expr::Var(pname), pty.clone()));
     }
@@ -1221,6 +1229,7 @@ fn lift_function(
         func_idx,
         func_ret_ty: entry.sig.result.clone(),
         ctx,
+        names,
         fresh_counter: 0,
         uses_effects: false,
         can_trap: false,
@@ -1254,6 +1263,7 @@ struct FuncLifter<'a> {
     func_idx: u32,
     func_ret_ty: Ty,
     ctx: &'a ModuleContext,
+    names: &'a mut NameScope,
     fresh_counter: usize,
     uses_effects: bool,
     can_trap: bool,
@@ -1265,7 +1275,7 @@ impl FuncLifter<'_> {
         let id = self.fresh_counter;
         self.fresh_counter += 1;
         let base = crate::ir::sanitize_ident(prefix);
-        format!("{base}_{id}")
+        self.names.fresh_unique(&format!("{base}_{id}"))
     }
 
     fn local_base_name(&self, local_index: u32) -> String {
@@ -1439,7 +1449,11 @@ impl FuncLifter<'_> {
                     collect_local_writes(else_body, &mut writes);
                     let mutates_live = writes.iter().any(|l| live_reads.contains(l));
 
-                    if !stmts_have_branch(then_body)
+                    // Only a tail value can safely stay as an expression. Otherwise
+                    // run the chosen arm before continuing, even for a void if.
+                    if rest.is_empty()
+                        && matches!(fallthrough, BranchTarget::Return { result_ty: ty } if ty == result_ty)
+                        && !stmts_have_branch(then_body)
                         && !stmts_have_branch(else_body)
                         && !stmts_have_loop(then_body)
                         && !stmts_have_loop(else_body)
@@ -1455,11 +1469,7 @@ impl FuncLifter<'_> {
                             else_branch: Box::new(else_expr),
                             result_ty: result_ty.clone(),
                         };
-                        if !matches!(result_ty, Ty::Unit) {
-                            state.stack.push((if_expr, result_ty.clone()));
-                        }
-                        idx += 1;
-                        continue;
+                        return Ok(fold_bindings(binds, if_expr));
                     }
 
                     let expr = self.lift_if_cps(
@@ -1679,7 +1689,7 @@ impl FuncLifter<'_> {
                         return Ok(fold_bindings(binds, expr));
                     }
                     other => {
-                        self.step_simple_op(other, &mut state, &mut binds)?;
+                        self.step_simple_op(other, rest.first(), &mut state, &mut binds)?;
                     }
                 },
             }
@@ -1890,7 +1900,7 @@ impl FuncLifter<'_> {
             loop_locals[l_idx as usize] = (Expr::Var(p_name), lty);
         }
         if loop_params.is_empty() {
-            loop_params.push(("_u".to_string(), Ty::Unit));
+            loop_params.push((self.fresh("_u"), Ty::Unit));
             init_args.push(Expr::Unit);
         }
 
@@ -2023,7 +2033,7 @@ impl FuncLifter<'_> {
             rest_locals[l_idx as usize] = (Expr::Var(m_name), lty);
         }
         if k_params.is_empty() {
-            k_params.push(("_u".to_string(), Ty::Unit));
+            k_params.push((self.fresh("_u"), Ty::Unit));
         }
 
         Ok(ContinuationSetup {
@@ -2039,21 +2049,16 @@ impl FuncLifter<'_> {
     fn step_simple_op(
         &mut self,
         op: &Operator<'_>,
+        next: Option<&Stmt<'_>>,
         state: &mut LiftState,
         binds: &mut Vec<(String, Ty, Expr)>,
     ) -> Result<(), TranspileError> {
+        let mut may_trap = false;
         match op {
             Operator::Nop => {}
             Operator::Drop => {
                 let (expr, ty) = pop_val(&mut state.stack)?;
-                if let Expr::Var(ref name) = expr {
-                    if let Some(last) = binds.last_mut()
-                        && last.0 == *name
-                        && !last.0.starts_with('_')
-                    {
-                        last.0 = format!("_{name}");
-                    }
-                } else if !is_trivial(&expr) {
+                if !is_trivial(&expr) {
                     let name = self.fresh("_drop");
                     binds.push((name, ty, expr));
                 }
@@ -2119,19 +2124,19 @@ impl FuncLifter<'_> {
             Operator::I32Sub => push_binop(&mut state.stack, BinOp::Sub, IntWidth::I32)?,
             Operator::I32Mul => push_binop(&mut state.stack, BinOp::Mul, IntWidth::I32)?,
             Operator::I32DivS => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::DivS, IntWidth::I32)?;
             }
             Operator::I32DivU => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::DivU, IntWidth::I32)?;
             }
             Operator::I32RemS => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::RemS, IntWidth::I32)?;
             }
             Operator::I32RemU => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::RemU, IntWidth::I32)?;
             }
             Operator::I32And => push_binop(&mut state.stack, BinOp::And, IntWidth::I32)?,
@@ -2161,19 +2166,19 @@ impl FuncLifter<'_> {
             Operator::I64Sub => push_binop(&mut state.stack, BinOp::Sub, IntWidth::I64)?,
             Operator::I64Mul => push_binop(&mut state.stack, BinOp::Mul, IntWidth::I64)?,
             Operator::I64DivS => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::DivS, IntWidth::I64)?;
             }
             Operator::I64DivU => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::DivU, IntWidth::I64)?;
             }
             Operator::I64RemS => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::RemS, IntWidth::I64)?;
             }
             Operator::I64RemU => {
-                self.can_trap = true;
+                may_trap = true;
                 push_binop(&mut state.stack, BinOp::RemU, IntWidth::I64)?;
             }
             Operator::I64And => push_binop(&mut state.stack, BinOp::And, IntWidth::I64)?,
@@ -2252,7 +2257,7 @@ impl FuncLifter<'_> {
                 })?;
                 let (target, target_ty) = pop_val(&mut state.stack)?;
                 let target = if let Ty::Option(inner) = target_ty {
-                    self.can_trap = true;
+                    may_trap = true;
                     Expr::UnwrapNonNull {
                         elem_ty: *inner,
                         target: Box::new(target),
@@ -2335,7 +2340,7 @@ impl FuncLifter<'_> {
                 ));
             }
             Operator::ArrayGet { array_type_index } => {
-                self.can_trap = true;
+                may_trap = true;
                 let elem_ty = self.ctx.array_elem_ty(*array_type_index)?.clone();
                 let (index, _) = pop_val(&mut state.stack)?;
                 let (array, array_ty) = pop_val(&mut state.stack)?;
@@ -2359,7 +2364,7 @@ impl FuncLifter<'_> {
             Operator::ArrayLen => {
                 let (array, array_ty) = pop_val(&mut state.stack)?;
                 let array = if let Ty::Option(inner) = array_ty {
-                    self.can_trap = true;
+                    may_trap = true;
                     Expr::UnwrapNonNull {
                         elem_ty: *inner,
                         target: Box::new(array),
@@ -2391,7 +2396,7 @@ impl FuncLifter<'_> {
                     .push((Expr::IsNull(Box::new(target)), Ty::I32));
             }
             Operator::RefAsNonNull => {
-                self.can_trap = true;
+                may_trap = true;
                 let (target, target_ty) = pop_val(&mut state.stack)?;
                 let Ty::Option(inner) = target_ty else {
                     return Err(TranspileError::InvalidIr(format!(
@@ -2438,7 +2443,7 @@ impl FuncLifter<'_> {
                 state.stack.push((expr, Ty::I32));
             }
             Operator::RefCastNonNull { hty } => {
-                self.can_trap = true;
+                may_trap = true;
                 let target_ty = self.ctx.lift_heap_type(*hty)?;
                 let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
                 let (variant_name, case_name, res_ty) =
@@ -2492,14 +2497,14 @@ impl FuncLifter<'_> {
                 if matches!(callee.sig.result, Ty::Unit) {
                     let name = self.fresh("_eff");
                     binds.push((name, Ty::Unit, call_expr));
-                } else if callee.kind == FuncKind::Effect {
-                    let name = self.fresh("res");
-                    binds.push((name.clone(), callee.sig.result.clone(), call_expr));
-                    state
-                        .stack
-                        .push((Expr::Var(name), callee.sig.result.clone()));
                 } else {
-                    state.stack.push((call_expr, callee.sig.result.clone()));
+                    // An internal call can also reach the host or trap. Its
+                    // transitive properties are not known until after lifting.
+                    let dropped = matches!(next, Some(Stmt::Op(Operator::Drop)));
+                    let prefix = if dropped { "_res" } else { "res" };
+                    let ty = callee.sig.result.clone();
+                    let value = self.bind_if_nontrivial(call_expr, ty.clone(), prefix, binds);
+                    state.stack.push((value, ty));
                 }
             }
 
@@ -2509,6 +2514,14 @@ impl FuncLifter<'_> {
                     detail: format!("{other:?}"),
                 });
             }
+        }
+        // Wasm evaluates instructions before select or a jump can discard
+        // their results. Keep only the computed value on the operand stack.
+        if may_trap {
+            self.can_trap = true;
+            let (expr, ty) = pop_val(&mut state.stack)?;
+            let value = self.bind_if_nontrivial(expr, ty.clone(), "_val", binds);
+            state.stack.push((value, ty));
         }
         Ok(())
     }
@@ -3366,7 +3379,7 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
     }
 }
 
-fn lower_traps(functions: &mut [FuncDef]) {
+fn lower_traps(functions: &mut [FuncDef], scopes: Vec<NameScope>) {
     let trapping_funcs: HashSet<String> = functions
         .iter()
         .filter(|f| f.can_trap)
@@ -3377,13 +3390,14 @@ fn lower_traps(functions: &mut [FuncDef]) {
         .map(|f| (f.name.clone(), f.result.clone()))
         .collect();
 
-    for func in functions.iter_mut() {
+    for (func, names) in functions.iter_mut().zip(scopes) {
         if !func.can_trap {
             continue;
         }
         let mut ctx = TrapLowerCtx {
             trapping_funcs: &trapping_funcs,
             func_ret_tys: &func_ret_tys,
+            names,
             counter: 0,
         };
         let old_body = std::mem::replace(&mut func.body, Expr::Unit);
@@ -3394,6 +3408,7 @@ fn lower_traps(functions: &mut [FuncDef]) {
 struct TrapLowerCtx<'a> {
     trapping_funcs: &'a HashSet<String>,
     func_ret_tys: &'a HashMap<String, Ty>,
+    names: NameScope,
     counter: usize,
 }
 
@@ -3401,7 +3416,7 @@ impl TrapLowerCtx<'_> {
     fn fresh(&mut self) -> String {
         let id = self.counter;
         self.counter += 1;
-        format!("_try_{id}")
+        self.names.fresh_unique(&format!("_try_{id}"))
     }
 
     fn is_direct_monadic(&self, expr: &Expr) -> bool {

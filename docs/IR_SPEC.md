@@ -81,8 +81,12 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Variant test / cast | `(variant.test V.C expr)` / `(variant.cast V.C T expr)` | Subtype test (`i32`) / downcast (traps `cast_failure`) |
 | Variant match | `(match-variant (result R) V.C scrut (C (x T) mb) (default fb))` | Single-case downcast match lowered from `br_on_cast` |
 | Internal call | `(call func arg0 arg1 ...)` | Threads `eff` automatically if callee has `uses_effects = true` |
-| Effect call | `(effect-call name arg0 arg1 ...)` | Always bound to a fresh `let` so effect order is preserved |
+| Effect call | `(effect-call name arg0 arg1 ...)` | Sequenced in Wasm instruction order, including calls through helpers |
 | Unit | `()` | Unit literal |
+
+## Evaluation order
+
+The lifter binds calls and potentially trapping instructions in execution order, before later instructions can discard their results. A tail binding of the form `let x = e in x` can reduce to `e`. For Wasm `select`, both operands and the condition have already performed their effects and trap checks before the IR conditional selects a value. A Wasm `if`, in contrast, runs only the chosen arm.
 
 ## Effect Propagation Rule
 
@@ -137,3 +141,5 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 ## Identifier Sanitization & Disambiguation
 
 `sanitize_ident` in [src/ir.rs](../src/ir.rs) replaces characters outside `[A-Za-z0-9_]` with `_`, prefixes leading digits with `_`, maps empty strings to `_unnamed`, and prefixes reserved Rocq/Coq, Lean 4, and `WasmBV` prelude identifiers (such as `match`, `end`, `let`, `fun`, `Type`, `Prop`, `Ok`, `Err`, `Some`, `None`, `fuel`, etc.) with `w_`. `NameScope` tracks used sanitized names per scope and appends `_1`, `_2`, ... whenever two distinct source identifiers collide after sanitization (e.g., `$foo-bar` and `$foo_bar` become `foo_bar` and `foo_bar_1`).
+
+Parameters, generated locals, continuation parameters, and trap temporaries share a per-function name scope. For example, a local named `$t` must not produce a binding that shadows a parameter named `$t_0`.
