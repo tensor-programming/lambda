@@ -1,26 +1,29 @@
 //! WebAssembly (Core + WasmGC) to strongly-typed functional IR lifter.
 //!
 //! Strictly fail-closed: unsupported instructions (such as linear memory ops,
-//! mutable globals, or indirect calls) return [`TranspileError::Unsupported`]
-//! rather than approximating semantics.
+//! mutable globals, mutable arrays, complex multi-level subtyping, or indirect calls)
+//! return [`TranspileError::Unsupported`] rather than approximating semantics.
 //!
-//! Structured control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`,
-//! `return`), live-out local mutations across branches, and direct/mutual recursion
-//! are lowered via join-point continuation-passing style (`LetFun` / `CallCont`)
-//! and fuel-bounded fixed points (`LetFix` / `CallLoop` / `Fixpoint`).
-//! Straight-line `if`/`else` blocks with no branches and no live-out local mutations
-//! stay in direct style.
+//! Supports:
+//! - Immutable WasmGC `struct`, `array`, recursive type groups (`rec`),
+//!   nullable references (`(ref null $T)` -> `option`), and 1-level empty-base
+//!   subtype hierarchies (lifted to algebraic `VariantDef` tagged unions).
+//! - Structured control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`,
+//!   `br_on_null`, `br_on_non_null`, `br_on_cast`, `return`), live-out local mutations,
+//!   and direct/mutual recursion via join-point CPS and fuel-bounded fixed points.
+//! - Collision-free, keyword-escaped identifiers via [`NameScope`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use wasmparser::{
-    BinaryReader, BlockType, CompositeInnerType, FieldType, Name, NameSectionReader, Operator,
-    Parser, Payload, RefType, StorageType, TypeRef, ValType, Validator, WasmFeatures,
+    BinaryReader, BlockType, CompositeInnerType, FieldType, HeapType, Name, NameSectionReader,
+    Operator, Parser, Payload, RefType, StorageType, TypeRef, ValType, Validator, WasmFeatures,
 };
 
 use crate::error::TranspileError;
 use crate::ir::{
-    BinOp, EffectDecl, Expr, FieldDef, FuncDef, IntWidth, Module, StructDef, TrapKind, Ty, UnOp,
+    BinOp, EffectDecl, Expr, FieldDef, FuncDef, IntWidth, Module, NameScope, StructDef, TrapKind,
+    Ty, UnOp, VariantCase, VariantDef,
 };
 
 /// Parses WebAssembly text format (`.wat`) and lifts it into the typed IR.
@@ -46,61 +49,51 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
     let names = collect_names(bytes)?;
     let mut ctx = ModuleContext::new(names);
 
+    let mut raw_types: Vec<RawTypeDef> = Vec::new();
+    let mut raw_imports: Vec<(String, String, u32)> = Vec::new();
+    let mut raw_local_funcs: Vec<u32> = Vec::new();
+    let mut raw_exports: Vec<(String, u32)> = Vec::new();
     let mut code_bodies = Vec::new();
+
     for payload in Parser::new(0).parse_all(bytes) {
         match payload? {
             Payload::TypeSection(reader) => {
                 for rec_group in reader {
                     for sub_type in rec_group?.types() {
-                        let type_idx = ctx.types.len() as u32;
-                        match &sub_type.composite_type.inner {
-                            CompositeInnerType::Func(func_ty) => {
-                                let params = func_ty
-                                    .params()
-                                    .iter()
-                                    .map(|vt| ctx.lift_val_type(*vt))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                let result = lift_results(func_ty.results(), &ctx)?;
-                                ctx.types.push(TypeEntry::Func(FuncSig { params, result }));
+                        let super_idx = match sub_type.supertype_idx {
+                            Some(pidx) => {
+                                Some(pidx.as_module_index().ok_or_else(|| {
+                                    TranspileError::Unsupported {
+                                        feature: "complex-subtyping",
+                                        detail: format!("non-module supertype {pidx:?}"),
+                                    }
+                                })?)
                             }
-                            CompositeInnerType::Struct(struct_ty) => {
-                                let sname = ctx
-                                    .names
-                                    .types
-                                    .get(&type_idx)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("Type{type_idx}"));
-                                let mut fields = Vec::with_capacity(struct_ty.fields.len());
-                                for (fidx, field) in struct_ty.fields.iter().enumerate() {
-                                    let fty = lift_field_type(field, &ctx)?;
-                                    let fname = ctx
-                                        .names
-                                        .fields
-                                        .get(&(type_idx, fidx as u32))
-                                        .cloned()
-                                        .unwrap_or_else(|| format!("f{fidx}"));
-                                    fields.push(FieldDef { name: fname, ty: fty });
-                                }
-                                let def = StructDef {
-                                    name: sname.clone(),
-                                    fields,
-                                };
-                                ctx.types.push(TypeEntry::Struct(def.clone()));
-                                ctx.structs.push(def);
-                            }
-                            CompositeInnerType::Array(_) => {
-                                return Err(TranspileError::Unsupported {
-                                    feature: "wasmgc-array",
-                                    detail: format!("array type at index {type_idx}"),
-                                });
-                            }
+                            None => None,
+                        };
+                        let kind = match &sub_type.composite_type.inner {
+                            CompositeInnerType::Func(func_ty) => RawTypeKind::Func {
+                                params: func_ty.params().to_vec(),
+                                results: func_ty.results().to_vec(),
+                            },
+                            CompositeInnerType::Struct(struct_ty) => RawTypeKind::Struct {
+                                fields: struct_ty.fields.to_vec(),
+                            },
+                            CompositeInnerType::Array(array_ty) => RawTypeKind::Array {
+                                element: array_ty.0,
+                            },
                             CompositeInnerType::Cont(_) => {
+                                let type_idx = raw_types.len();
                                 return Err(TranspileError::Unsupported {
                                     feature: "wasm-continuations",
                                     detail: format!("continuation type at index {type_idx}"),
                                 });
                             }
-                        }
+                        };
+                        raw_types.push(RawTypeDef {
+                            supertype: super_idx,
+                            kind,
+                        });
                     }
                 }
             }
@@ -109,32 +102,11 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
                     let import = import?;
                     match import.ty {
                         TypeRef::Func(type_idx) => {
-                            let sig = ctx.func_sig(type_idx)?.clone();
-                            let func_idx = ctx.all_funcs.len() as u32;
-                            let name = ctx
-                                .names
-                                .functions
-                                .get(&func_idx)
-                                .cloned()
-                                .unwrap_or_else(|| import.name.to_string());
-                            let params = sig
-                                .params
-                                .iter()
-                                .enumerate()
-                                .map(|(i, ty)| (format!("p{i}"), ty.clone()))
-                                .collect();
-                            let eff = EffectDecl {
-                                module: import.module.to_string(),
-                                name: name.clone(),
-                                params,
-                                result: sig.result.clone(),
-                            };
-                            ctx.effects.push(eff);
-                            ctx.all_funcs.push(FuncEntry {
-                                name,
-                                sig,
-                                kind: FuncKind::Effect,
-                            });
+                            raw_imports.push((
+                                import.module.to_string(),
+                                import.name.to_string(),
+                                type_idx,
+                            ));
                         }
                         other => {
                             return Err(TranspileError::Unsupported {
@@ -147,40 +119,14 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
             }
             Payload::FunctionSection(reader) => {
                 for type_idx in reader {
-                    let type_idx = type_idx?;
-                    let sig = ctx.func_sig(type_idx)?.clone();
-                    let func_idx = ctx.all_funcs.len() as u32;
-                    let name = ctx
-                        .names
-                        .functions
-                        .get(&func_idx)
-                        .cloned()
-                        .unwrap_or_else(|| format!("func_{func_idx}"));
-                    ctx.local_func_indices.push(func_idx);
-                    ctx.all_funcs.push(FuncEntry {
-                        name,
-                        sig,
-                        kind: FuncKind::Internal,
-                    });
+                    raw_local_funcs.push(type_idx?);
                 }
             }
             Payload::ExportSection(reader) => {
                 for export in reader {
                     let export = export?;
                     if matches!(export.kind, wasmparser::ExternalKind::Func) {
-                        let entry = ctx.all_funcs.get_mut(export.index as usize).ok_or_else(
-                            || {
-                                TranspileError::InvalidIr(format!(
-                                    "unknown export func {}",
-                                    export.index
-                                ))
-                            },
-                        )?;
-                        if !ctx.names.functions.contains_key(&export.index) {
-                            entry.name = export.name.to_string();
-                        }
-                        ctx.exports
-                            .push((export.name.to_string(), entry.name.clone()));
+                        raw_exports.push((export.name.to_string(), export.index));
                     }
                 }
             }
@@ -201,6 +147,72 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
             }
             _ => {}
         }
+    }
+
+    // Two-pass resolution over TypeSection (handles `rec` groups, arrays, and 1-level variants).
+    ctx.resolve_types(&raw_types)?;
+
+    // Register imports and local functions with collision-free sanitized names.
+    for (i, (module_name, imp_name, type_idx)) in raw_imports.into_iter().enumerate() {
+        let sig = ctx.func_sig(type_idx)?.clone();
+        let func_idx = i as u32;
+        let raw_name = ctx
+            .names
+            .functions
+            .get(&func_idx)
+            .cloned()
+            .unwrap_or_else(|| imp_name.clone());
+        let name = ctx.func_scope.fresh_unique(&raw_name);
+        let params = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(p, ty)| (format!("p{p}"), ty.clone()))
+            .collect();
+        ctx.effects.push(EffectDecl {
+            module: module_name,
+            name: name.clone(),
+            params,
+            result: sig.result.clone(),
+        });
+        ctx.all_funcs.push(FuncEntry {
+            name,
+            sig,
+            kind: FuncKind::Effect,
+        });
+    }
+
+    let import_count = ctx.all_funcs.len() as u32;
+    let export_names_by_idx: HashMap<u32, String> = raw_exports
+        .iter()
+        .map(|(name, idx)| (*idx, name.clone()))
+        .collect();
+
+    for (offset, type_idx) in raw_local_funcs.into_iter().enumerate() {
+        let sig = ctx.func_sig(type_idx)?.clone();
+        let func_idx = import_count + offset as u32;
+        let raw_name = ctx
+            .names
+            .functions
+            .get(&func_idx)
+            .cloned()
+            .or_else(|| export_names_by_idx.get(&func_idx).cloned())
+            .unwrap_or_else(|| format!("func_{func_idx}"));
+        let name = ctx.func_scope.fresh_unique(&raw_name);
+        ctx.local_func_indices.push(func_idx);
+        ctx.all_funcs.push(FuncEntry {
+            name,
+            sig,
+            kind: FuncKind::Internal,
+        });
+    }
+
+    for (export_name, func_idx) in raw_exports {
+        let entry = ctx
+            .all_funcs
+            .get(func_idx as usize)
+            .ok_or_else(|| TranspileError::InvalidIr(format!("unknown export func {func_idx}")))?;
+        ctx.exports.push((export_name, entry.name.clone()));
     }
 
     if code_bodies.len() != ctx.local_func_indices.len() {
@@ -226,6 +238,7 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
 
     let module = Module {
         structs: ctx.structs,
+        variants: ctx.variants,
         effects: ctx.effects,
         functions,
         exports: ctx.exports,
@@ -296,6 +309,24 @@ fn collect_names(bytes: &[u8]) -> Result<WasmNames, TranspileError> {
     Ok(names)
 }
 
+struct RawTypeDef {
+    supertype: Option<u32>,
+    kind: RawTypeKind,
+}
+
+enum RawTypeKind {
+    Func {
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+    },
+    Struct {
+        fields: Vec<FieldType>,
+    },
+    Array {
+        element: FieldType,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct FuncSig {
     params: Vec<Ty>,
@@ -306,6 +337,8 @@ struct FuncSig {
 enum TypeEntry {
     Func(FuncSig),
     Struct(StructDef),
+    Array(Ty),
+    Variant(VariantDef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,8 +356,14 @@ struct FuncEntry {
 
 struct ModuleContext {
     names: WasmNames,
+    type_scope: NameScope,
+    field_scope: NameScope,
+    func_scope: NameScope,
     types: Vec<TypeEntry>,
     structs: Vec<StructDef>,
+    variants: Vec<VariantDef>,
+    /// Maps a concrete subtype struct IR name to its parent variant IR name.
+    struct_to_variant: HashMap<String, String>,
     effects: Vec<EffectDecl>,
     all_funcs: Vec<FuncEntry>,
     local_func_indices: Vec<u32>,
@@ -335,8 +374,13 @@ impl ModuleContext {
     fn new(names: WasmNames) -> Self {
         Self {
             names,
+            type_scope: NameScope::new(),
+            field_scope: NameScope::new(),
+            func_scope: NameScope::new(),
             types: Vec::new(),
             structs: Vec::new(),
+            variants: Vec::new(),
+            struct_to_variant: HashMap::new(),
             effects: Vec::new(),
             all_funcs: Vec::new(),
             local_func_indices: Vec::new(),
@@ -344,11 +388,209 @@ impl ModuleContext {
         }
     }
 
+    fn resolve_types(&mut self, raw_types: &[RawTypeDef]) -> Result<(), TranspileError> {
+        // Identify 1-level empty-base variant families.
+        let mut variant_children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (idx, rdef) in raw_types.iter().enumerate() {
+            if let Some(sup) = rdef.supertype {
+                let sup_def = raw_types.get(sup as usize).ok_or_else(|| {
+                    TranspileError::InvalidIr(format!("unknown supertype index {sup}"))
+                })?;
+                if sup_def.supertype.is_some() {
+                    return Err(TranspileError::Unsupported {
+                        feature: "complex-subtyping",
+                        detail: format!("multi-level subtype hierarchy at type {idx}"),
+                    });
+                }
+                match (&sup_def.kind, &rdef.kind) {
+                    (RawTypeKind::Struct { fields }, RawTypeKind::Struct { .. })
+                        if fields.is_empty() =>
+                    {
+                        variant_children.entry(sup).or_default().push(idx as u32);
+                    }
+                    _ => {
+                        return Err(TranspileError::Unsupported {
+                            feature: "complex-subtyping",
+                            detail: format!(
+                                "only empty base structs with concrete struct subtypes are supported (type {idx})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Pass 1: assign collision-free IR names for all struct/variant types.
+        let mut type_ir_names: Vec<Option<String>> = vec![None; raw_types.len()];
+        for (idx, rdef) in raw_types.iter().enumerate() {
+            if matches!(rdef.kind, RawTypeKind::Struct { .. }) {
+                let raw_name = self
+                    .names
+                    .types
+                    .get(&(idx as u32))
+                    .cloned()
+                    .unwrap_or_else(|| format!("Type{idx}"));
+                type_ir_names[idx] = Some(self.type_scope.fresh_unique(&raw_name));
+            }
+        }
+
+        // Also record struct -> variant parent mapping before lifting fields.
+        for (&base_idx, children) in &variant_children {
+            let base_name = type_ir_names[base_idx as usize]
+                .clone()
+                .expect("variant base has name");
+            for &child_idx in children {
+                let child_name = type_ir_names[child_idx as usize]
+                    .clone()
+                    .expect("variant child has name");
+                self.struct_to_variant
+                    .insert(child_name, base_name.clone());
+            }
+        }
+
+        // Precompute Array element IR types (arrays may reference structs/variants by index).
+        let is_variant_base = |idx: u32| variant_children.contains_key(&idx);
+
+        let lift_vt = |vt: ValType| -> Result<Ty, TranspileError> {
+            match vt {
+                ValType::I32 => Ok(Ty::I32),
+                ValType::I64 => Ok(Ty::I64),
+                ValType::Ref(ref_ty) => lift_ref_using_table(
+                    ref_ty,
+                    raw_types,
+                    &type_ir_names,
+                    &is_variant_base,
+                ),
+                other => Err(TranspileError::Unsupported {
+                    feature: "val-type",
+                    detail: format!("{other:?}"),
+                }),
+            }
+        };
+
+        let lift_field = |field: &FieldType| -> Result<Ty, TranspileError> {
+            if field.mutable {
+                return Err(TranspileError::Unsupported {
+                    feature: "mutable-struct-field",
+                    detail: "mutable WasmGC struct/array fields are rejected in the pure subset"
+                        .to_string(),
+                });
+            }
+            match field.element_type {
+                StorageType::Val(vt) => lift_vt(vt),
+                StorageType::I8 | StorageType::I16 => Err(TranspileError::Unsupported {
+                    feature: "packed-struct-field",
+                    detail: format!("{:?}", field.element_type),
+                }),
+            }
+        };
+
+        // Pass 2: materialize all TypeEntry items.
+        let mut type_entries = Vec::with_capacity(raw_types.len());
+        for (idx, rdef) in raw_types.iter().enumerate() {
+            match &rdef.kind {
+                RawTypeKind::Func { params, results } => {
+                    let p = params
+                        .iter()
+                        .map(|vt| lift_vt(*vt))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let r = match results.as_slice() {
+                        [] => Ty::Unit,
+                        [single] => lift_vt(*single)?,
+                        many => {
+                            return Err(TranspileError::Unsupported {
+                                feature: "multi-value",
+                                detail: format!("{} return values", many.len()),
+                            });
+                        }
+                    };
+                    type_entries.push(TypeEntry::Func(FuncSig { params: p, result: r }));
+                }
+                RawTypeKind::Array { element } => {
+                    let elem_ty = lift_field(element)?;
+                    type_entries.push(TypeEntry::Array(elem_ty));
+                }
+                RawTypeKind::Struct { fields } => {
+                    let ir_name = type_ir_names[idx].clone().expect("struct has name");
+                    if let Some(children) = variant_children.get(&(idx as u32)) {
+                        let cases = children
+                            .iter()
+                            .map(|&child_idx| {
+                                let child_name = type_ir_names[child_idx as usize]
+                                    .clone()
+                                    .expect("child has name");
+                                VariantCase {
+                                    name: child_name.clone(),
+                                    payload: Some(Ty::Struct(child_name)),
+                                }
+                            })
+                            .collect();
+                        let vdef = VariantDef {
+                            name: ir_name,
+                            cases,
+                        };
+                        self.variants.push(vdef.clone());
+                        type_entries.push(TypeEntry::Variant(vdef));
+                    } else {
+                        let mut ir_fields = Vec::with_capacity(fields.len());
+                        for (fidx, field) in fields.iter().enumerate() {
+                            let fty = lift_field(field)?;
+                            let raw_fname = self
+                                .names
+                                .fields
+                                .get(&(idx as u32, fidx as u32))
+                                .cloned()
+                                .unwrap_or_else(|| format!("f{fidx}"));
+                            let fname = self.field_scope.fresh_unique(&raw_fname);
+                            ir_fields.push(FieldDef {
+                                name: fname,
+                                ty: fty,
+                            });
+                        }
+                        let sdef = StructDef {
+                            name: ir_name,
+                            fields: ir_fields,
+                            is_recursive: false,
+                        };
+                        self.structs.push(sdef.clone());
+                        type_entries.push(TypeEntry::Struct(sdef));
+                    }
+                }
+            }
+        }
+
+        // Detect recursive structs (direct or mutual via Struct/Array/Option/Variant).
+        let structs_snapshot = self.structs.clone();
+        let variants_snapshot = self.variants.clone();
+        for st in &mut self.structs {
+            if struct_is_recursive(&st.name, &structs_snapshot, &variants_snapshot) {
+                st.is_recursive = true;
+            }
+        }
+        // Keep `type_entries` structs synchronized with `is_recursive`.
+        let rec_names: HashSet<&str> = self
+            .structs
+            .iter()
+            .filter(|s| s.is_recursive)
+            .map(|s| s.name.as_str())
+            .collect();
+        for entry in &mut type_entries {
+            if let TypeEntry::Struct(s) = entry
+                && rec_names.contains(s.name.as_str())
+            {
+                s.is_recursive = true;
+            }
+        }
+
+        self.types = type_entries;
+        Ok(())
+    }
+
     fn func_sig(&self, type_idx: u32) -> Result<&FuncSig, TranspileError> {
         match self.types.get(type_idx as usize) {
             Some(TypeEntry::Func(sig)) => Ok(sig),
-            Some(TypeEntry::Struct(_)) => Err(TranspileError::InvalidIr(format!(
-                "type {type_idx} is a struct, expected function"
+            Some(_) => Err(TranspileError::InvalidIr(format!(
+                "type {type_idx} is not a function"
             ))),
             None => Err(TranspileError::InvalidIr(format!(
                 "unknown type index {type_idx}"
@@ -359,8 +601,20 @@ impl ModuleContext {
     fn struct_def(&self, type_idx: u32) -> Result<&StructDef, TranspileError> {
         match self.types.get(type_idx as usize) {
             Some(TypeEntry::Struct(def)) => Ok(def),
-            Some(TypeEntry::Func(_)) => Err(TranspileError::InvalidIr(format!(
-                "type {type_idx} is a function, expected struct"
+            Some(_) => Err(TranspileError::InvalidIr(format!(
+                "type {type_idx} is not a struct"
+            ))),
+            None => Err(TranspileError::InvalidIr(format!(
+                "unknown type index {type_idx}"
+            ))),
+        }
+    }
+
+    fn array_elem_ty(&self, type_idx: u32) -> Result<&Ty, TranspileError> {
+        match self.types.get(type_idx as usize) {
+            Some(TypeEntry::Array(ty)) => Ok(ty),
+            Some(_) => Err(TranspileError::InvalidIr(format!(
+                "type {type_idx} is not an array"
             ))),
             None => Err(TranspileError::InvalidIr(format!(
                 "unknown type index {type_idx}"
@@ -381,53 +635,203 @@ impl ModuleContext {
     }
 
     fn lift_ref_type(&self, ref_ty: RefType) -> Result<Ty, TranspileError> {
-        if let Some(idx) = ref_ty.type_index() {
-            let idx = idx
-                .as_module_index()
-                .ok_or_else(|| TranspileError::Unsupported {
-                    feature: "rec-group-ref",
-                    detail: format!("{ref_ty:?}"),
-                })?;
-            let sname = self
-                .names
-                .types
-                .get(&idx)
-                .cloned()
-                .unwrap_or_else(|| format!("Type{idx}"));
-            Ok(Ty::Struct(sname))
+        let base = self.lift_heap_type(ref_ty.heap_type())?;
+        if ref_ty.is_nullable() {
+            Ok(Ty::Option(Box::new(base)))
         } else {
-            Err(TranspileError::Unsupported {
+            Ok(base)
+        }
+    }
+
+    fn lift_heap_type(&self, hty: HeapType) -> Result<Ty, TranspileError> {
+        match hty {
+            HeapType::Concrete(idx) => {
+                let idx = idx
+                    .as_module_index()
+                    .ok_or_else(|| TranspileError::Unsupported {
+                        feature: "rec-group-ref",
+                        detail: format!("{hty:?}"),
+                    })?;
+                match self.types.get(idx as usize) {
+                    Some(TypeEntry::Struct(s)) => Ok(Ty::Struct(s.name.clone())),
+                    Some(TypeEntry::Array(elem)) => Ok(Ty::Array(Box::new(elem.clone()))),
+                    Some(TypeEntry::Variant(v)) => Ok(Ty::Variant(v.name.clone())),
+                    Some(TypeEntry::Func(_)) => Err(TranspileError::Unsupported {
+                        feature: "funcref",
+                        detail: format!("function reference at type {idx}"),
+                    }),
+                    None => Err(TranspileError::InvalidIr(format!(
+                        "unknown type index {idx}"
+                    ))),
+                }
+            }
+            other => Err(TranspileError::Unsupported {
                 feature: "ref-type",
-                detail: format!("{ref_ty:?}"),
-            })
+                detail: format!("{other:?}"),
+            }),
+        }
+    }
+
+    /// Implicitly coerces `expr` from `actual` to `expected` for WasmGC subtyping
+    /// (`T <: option<T>`, `Sub <: Variant`, `Sub <: option<Variant>`).
+    fn coerce(&self, expr: Expr, actual: &Ty, expected: &Ty) -> Expr {
+        if actual == expected {
+            return expr;
+        }
+        match (actual, expected) {
+            (a, Ty::Option(inner)) => {
+                if a == inner.as_ref() {
+                    Expr::Some(Box::new(expr))
+                } else if let (Ty::Struct(sub), Ty::Variant(base)) = (a, inner.as_ref())
+                    && self.struct_to_variant.get(sub).is_some_and(|v| v == base)
+                {
+                    Expr::Some(Box::new(Expr::VariantNew {
+                        variant_name: base.clone(),
+                        case_name: sub.clone(),
+                        payload: Some(Box::new(expr)),
+                    }))
+                } else {
+                    expr
+                }
+            }
+            (Ty::Struct(sub), Ty::Variant(base))
+                if self.struct_to_variant.get(sub).is_some_and(|v| v == base) =>
+            {
+                Expr::VariantNew {
+                    variant_name: base.clone(),
+                    case_name: sub.clone(),
+                    payload: Some(Box::new(expr)),
+                }
+            }
+            _ => expr,
         }
     }
 }
 
-fn lift_results(results: &[ValType], ctx: &ModuleContext) -> Result<Ty, TranspileError> {
-    match results {
-        [] => Ok(Ty::Unit),
-        [single] => ctx.lift_val_type(*single),
-        many => Err(TranspileError::Unsupported {
-            feature: "multi-value",
-            detail: format!("{} return values", many.len()),
-        }),
+fn lift_ref_using_table(
+    ref_ty: RefType,
+    raw_types: &[RawTypeDef],
+    type_ir_names: &[Option<String>],
+    is_variant_base: &dyn Fn(u32) -> bool,
+) -> Result<Ty, TranspileError> {
+    let idx = ref_ty
+        .type_index()
+        .and_then(|i| i.as_module_index())
+        .ok_or_else(|| TranspileError::Unsupported {
+            feature: "ref-type",
+            detail: format!("{ref_ty:?}"),
+        })?;
+    let base = match raw_types.get(idx as usize) {
+        Some(RawTypeDef {
+            kind: RawTypeKind::Struct { .. },
+            ..
+        }) => {
+            let name = type_ir_names[idx as usize]
+                .clone()
+                .expect("struct/variant has name");
+            if is_variant_base(idx) {
+                Ty::Variant(name)
+            } else {
+                Ty::Struct(name)
+            }
+        }
+        Some(RawTypeDef {
+            kind: RawTypeKind::Array { element },
+            ..
+        }) => {
+            if element.mutable {
+                return Err(TranspileError::Unsupported {
+                    feature: "mutable-struct-field",
+                    detail: "mutable WasmGC array fields are rejected in the pure subset"
+                        .to_string(),
+                });
+            }
+            let elem_ty = match element.element_type {
+                StorageType::Val(ValType::I32) => Ty::I32,
+                StorageType::Val(ValType::I64) => Ty::I64,
+                StorageType::Val(ValType::Ref(inner_ref)) => {
+                    lift_ref_using_table(inner_ref, raw_types, type_ir_names, is_variant_base)?
+                }
+                other => {
+                    return Err(TranspileError::Unsupported {
+                        feature: "array-elem-type",
+                        detail: format!("{other:?}"),
+                    });
+                }
+            };
+            Ty::Array(Box::new(elem_ty))
+        }
+        Some(RawTypeDef {
+            kind: RawTypeKind::Func { .. },
+            ..
+        }) => {
+            return Err(TranspileError::Unsupported {
+                feature: "funcref",
+                detail: format!("function reference at type {idx}"),
+            });
+        }
+        None => {
+            return Err(TranspileError::InvalidIr(format!(
+                "unknown type index {idx}"
+            )));
+        }
+    };
+    if ref_ty.is_nullable() {
+        Ok(Ty::Option(Box::new(base)))
+    } else {
+        Ok(base)
     }
 }
 
-fn lift_field_type(field: &FieldType, ctx: &ModuleContext) -> Result<Ty, TranspileError> {
-    if field.mutable {
-        return Err(TranspileError::Unsupported {
-            feature: "mutable-struct-field",
-            detail: "mutable WasmGC struct fields are rejected in the pure subset".to_string(),
-        });
-    }
-    match field.element_type {
-        StorageType::Val(vt) => ctx.lift_val_type(vt),
-        StorageType::I8 | StorageType::I16 => Err(TranspileError::Unsupported {
-            feature: "packed-struct-field",
-            detail: format!("{:?}", field.element_type),
-        }),
+fn struct_is_recursive(target: &str, structs: &[StructDef], variants: &[VariantDef]) -> bool {
+    let mut visited = HashSet::new();
+    let Some(start) = structs.iter().find(|s| s.name == target) else {
+        return false;
+    };
+    start
+        .fields
+        .iter()
+        .any(|f| ty_reaches(&f.ty, target, structs, variants, &mut visited))
+}
+
+fn ty_reaches(
+    ty: &Ty,
+    target: &str,
+    structs: &[StructDef],
+    variants: &[VariantDef],
+    visited: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Ty::Struct(name) => {
+            if name == target {
+                return true;
+            }
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            structs.iter().find(|s| s.name == *name).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| ty_reaches(&f.ty, target, structs, variants, visited))
+            })
+        }
+        Ty::Variant(name) => {
+            if !visited.insert(format!("v:{name}")) {
+                return false;
+            }
+            variants.iter().find(|v| v.name == *name).is_some_and(|v| {
+                v.cases
+                    .iter()
+                    .filter_map(|c| c.payload.as_ref())
+                    .any(|pt| ty_reaches(pt, target, structs, variants, visited))
+            })
+        }
+        Ty::Array(inner) | Ty::Option(inner) => ty_reaches(inner, target, structs, variants, visited),
+        Ty::Result { ok, err } => {
+            ty_reaches(ok, target, structs, variants, visited)
+                || ty_reaches(err, target, structs, variants, visited)
+        }
+        Ty::I32 | Ty::I64 | Ty::Bool | Ty::Unit | Ty::String => false,
     }
 }
 
@@ -509,19 +913,19 @@ fn parse_stmts<'a>(
                     stmts: Vec::new(),
                 });
             }
+            Operator::Loop { blockty } => {
+                let result_ty = lift_block_type(blockty, ctx)?;
+                stack.push(OpenBlock::Loop {
+                    result_ty,
+                    stmts: Vec::new(),
+                });
+            }
             Operator::If { blockty } => {
                 let result_ty = lift_block_type(blockty, ctx)?;
                 stack.push(OpenBlock::If {
                     result_ty,
                     then_stmts: Vec::new(),
                     else_stmts: None,
-                });
-            }
-            Operator::Loop { blockty } => {
-                let result_ty = lift_block_type(blockty, ctx)?;
-                stack.push(OpenBlock::Loop {
-                    result_ty,
-                    stmts: Vec::new(),
                 });
             }
             Operator::Else => match stack.last_mut() {
@@ -606,9 +1010,15 @@ fn stmts_have_branch(stmts: &[Stmt<'_>]) -> bool {
     for stmt in stmts {
         match stmt {
             Stmt::BrTable { .. } => return true,
-            Stmt::Op(Operator::Br { .. } | Operator::BrIf { .. } | Operator::Return) => {
-                return true;
-            }
+            Stmt::Op(
+                Operator::Br { .. }
+                | Operator::BrIf { .. }
+                | Operator::BrOnNull { .. }
+                | Operator::BrOnNonNull { .. }
+                | Operator::BrOnCast { .. }
+                | Operator::BrOnCastFail { .. }
+                | Operator::Return,
+            ) => return true,
             Stmt::Op(_) => {}
             Stmt::Block { body, .. } | Stmt::Loop { body, .. } => {
                 if stmts_have_branch(body) {
@@ -737,7 +1147,10 @@ impl BranchTarget {
 }
 
 fn is_trivial(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(_) | Expr::IntLit { .. } | Expr::Unit)
+    matches!(
+        expr,
+        Expr::Var(_) | Expr::IntLit { .. } | Expr::Unit | Expr::None { .. }
+    )
 }
 
 fn fold_bindings(bindings: Vec<(String, Ty, Expr)>, tail: Expr) -> Expr {
@@ -762,15 +1175,17 @@ fn lift_function(
         .get(func_idx as usize)
         .ok_or_else(|| TranspileError::InvalidIr(format!("unknown function {func_idx}")))?;
 
+    let mut param_scope = NameScope::new();
     let mut params = Vec::with_capacity(entry.sig.params.len());
     let mut locals = Vec::with_capacity(entry.sig.params.len());
     for (i, pty) in entry.sig.params.iter().enumerate() {
-        let pname = ctx
+        let raw_pname = ctx
             .names
             .locals
             .get(&(func_idx, i as u32))
             .cloned()
             .unwrap_or_else(|| format!("p{i}"));
+        let pname = param_scope.fresh_unique(&raw_pname);
         params.push((pname.clone(), pty.clone()));
         locals.push((Expr::Var(pname), pty.clone()));
     }
@@ -778,7 +1193,7 @@ fn lift_function(
     for local in body.get_locals_reader()? {
         let (count, vt) = local?;
         let ty = ctx.lift_val_type(vt)?;
-        let default = match ty {
+        let default = match &ty {
             Ty::I32 => Expr::IntLit {
                 width: IntWidth::I32,
                 value: 0,
@@ -787,7 +1202,11 @@ fn lift_function(
                 width: IntWidth::I64,
                 value: 0,
             },
-            Ty::Bool | Ty::Unit | Ty::Struct(_) => Expr::Unit,
+            Ty::Option(inner) => Expr::None {
+                elem_ty: (**inner).clone(),
+            },
+            Ty::Bool | Ty::Unit | Ty::String | Ty::Array(_) | Ty::Result { .. }
+            | Ty::Struct(_) | Ty::Variant(_) => Expr::Unit,
         };
         for _ in 0..count {
             locals.push((default.clone(), ty.clone()));
@@ -842,7 +1261,8 @@ impl FuncLifter<'_> {
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.fresh_counter;
         self.fresh_counter += 1;
-        format!("{prefix}_{id}")
+        let base = crate::ir::sanitize_ident(prefix);
+        format!("{base}_{id}")
     }
 
     fn local_base_name(&self, local_index: u32) -> String {
@@ -901,13 +1321,20 @@ impl FuncLifter<'_> {
         Ok(&targets[idx])
     }
 
-    fn emit_jump(target: &BranchTarget, value: Option<Expr>, locals: &[(Expr, Ty)]) -> Expr {
+    fn emit_jump(
+        &self,
+        target: &BranchTarget,
+        value: Option<(Expr, Ty)>,
+        locals: &[(Expr, Ty)],
+    ) -> Expr {
         match target {
             BranchTarget::Return { result_ty } => {
                 if matches!(result_ty, Ty::Unit) {
                     Expr::Unit
+                } else if let Some((v, vty)) = value {
+                    self.ctx.coerce(v, &vty, result_ty)
                 } else {
-                    value.unwrap_or(Expr::Unit)
+                    Expr::Unit
                 }
             }
             BranchTarget::Cont {
@@ -917,9 +1344,9 @@ impl FuncLifter<'_> {
             } => {
                 let mut args = Vec::new();
                 if !matches!(result_ty, Ty::Unit)
-                    && let Some(v) = value
+                    && let Some((v, vty)) = value
                 {
-                    args.push(v);
+                    args.push(self.ctx.coerce(v, &vty, result_ty));
                 }
                 for &l_idx in mutated_locals {
                     if let Some((expr, _)) = locals.get(l_idx as usize) {
@@ -1002,7 +1429,6 @@ impl FuncLifter<'_> {
                 } => {
                     let (cond, _) = pop_val(&mut state.stack)?;
 
-                    // Check whether we can stay in clean direct style (no branches, no loops, no live-out mutations).
                     let mut live_reads = outer_reads.clone();
                     collect_local_reads(rest, &mut live_reads);
                     let mut writes = BTreeSet::new();
@@ -1016,8 +1442,10 @@ impl FuncLifter<'_> {
                         && !stmts_have_loop(else_body)
                         && !mutates_live
                     {
-                        let then_expr = self.lift_direct_branch(then_body, result_ty, &state.locals)?;
-                        let else_expr = self.lift_direct_branch(else_body, result_ty, &state.locals)?;
+                        let then_expr =
+                            self.lift_direct_branch(then_body, result_ty, &state.locals)?;
+                        let else_expr =
+                            self.lift_direct_branch(else_body, result_ty, &state.locals)?;
                         let if_expr = Expr::If {
                             cond: Box::new(cond),
                             then_branch: Box::new(then_expr),
@@ -1031,7 +1459,6 @@ impl FuncLifter<'_> {
                         continue;
                     }
 
-                    // CPS join-point path for branching, looping, or live-out local-mutating `if`.
                     let expr = self.lift_if_cps(
                         cond,
                         result_ty,
@@ -1058,16 +1485,16 @@ impl FuncLifter<'_> {
                         None
                     } else {
                         let (v, vty) = pop_val(&mut state.stack)?;
-                        let v_bound = self.bind_if_nontrivial(v, vty, "_bv", &mut binds);
-                        Some(v_bound)
+                        let v_bound = self.bind_if_nontrivial(v, vty.clone(), "_bv", &mut binds);
+                        Some((v_bound, vty))
                     };
                     let mut cases = Vec::with_capacity(case_depths.len());
                     for &d in case_depths {
                         let t = Self::resolve_target(targets, d)?;
-                        cases.push(Self::emit_jump(t, branch_val.clone(), &state.locals));
+                        cases.push(self.emit_jump(t, branch_val.clone(), &state.locals));
                     }
                     let default_expr =
-                        Self::emit_jump(default_target, branch_val, &state.locals);
+                        self.emit_jump(default_target, branch_val, &state.locals);
                     let expr = if cases.is_empty() {
                         if !is_trivial(&scrutinee) {
                             let drop_name = self.fresh("_drop");
@@ -1100,11 +1527,11 @@ impl FuncLifter<'_> {
                         let val = if matches!(ret_target.branch_result_ty(), Ty::Unit) {
                             None
                         } else {
-                            Some(pop_val(&mut state.stack)?.0)
+                            Some(pop_val(&mut state.stack)?)
                         };
                         return Ok(fold_bindings(
                             binds,
-                            Self::emit_jump(ret_target, val, &state.locals),
+                            self.emit_jump(ret_target, val, &state.locals),
                         ));
                     }
                     Operator::Br { relative_depth } => {
@@ -1112,11 +1539,11 @@ impl FuncLifter<'_> {
                         let val = if matches!(target.branch_result_ty(), Ty::Unit) {
                             None
                         } else {
-                            Some(pop_val(&mut state.stack)?.0)
+                            Some(pop_val(&mut state.stack)?)
                         };
                         return Ok(fold_bindings(
                             binds,
-                            Self::emit_jump(target, val, &state.locals),
+                            self.emit_jump(target, val, &state.locals),
                         ));
                     }
                     Operator::BrIf { relative_depth } => {
@@ -1127,10 +1554,10 @@ impl FuncLifter<'_> {
                         } else {
                             let (v, vty) = pop_val(&mut state.stack)?;
                             let v_bound = self.bind_if_nontrivial(v, vty.clone(), "_bv", &mut binds);
-                            state.stack.push((v_bound.clone(), vty));
-                            Some(v_bound)
+                            state.stack.push((v_bound.clone(), vty.clone()));
+                            Some((v_bound, vty))
                         };
-                        let then_expr = Self::emit_jump(target, branch_val, &state.locals);
+                        let then_expr = self.emit_jump(target, branch_val, &state.locals);
                         let else_expr =
                             self.lift_stmts(rest, state, targets, fallthrough, outer_reads)?;
                         let if_expr = Expr::If {
@@ -1141,6 +1568,113 @@ impl FuncLifter<'_> {
                         };
                         return Ok(fold_bindings(binds, if_expr));
                     }
+                    Operator::BrOnNull { relative_depth } => {
+                        let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
+                        let Ty::Option(inner_ty) = scrut_ty else {
+                            return Err(TranspileError::InvalidIr(format!(
+                                "br_on_null expects Option type, got {scrut_ty:?}"
+                            )));
+                        };
+                        let target = Self::resolve_target(targets, *relative_depth)?;
+                        let some_var = self.fresh("_nn");
+                        let none_branch = self.emit_jump(target, None, &state.locals);
+                        state.stack.push((Expr::Var(some_var.clone()), (*inner_ty).clone()));
+                        let some_branch =
+                            self.lift_stmts(rest, state, targets, fallthrough, outer_reads)?;
+                        return Ok(fold_bindings(
+                            binds,
+                            Expr::MatchOption {
+                                scrutinee: Box::new(scrutinee),
+                                none_branch: Box::new(none_branch),
+                                some_var,
+                                some_ty: *inner_ty,
+                                some_branch: Box::new(some_branch),
+                                result_ty: self.func_ret_ty.clone(),
+                            },
+                        ));
+                    }
+                    Operator::BrOnNonNull { relative_depth } => {
+                        let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
+                        let Ty::Option(inner_ty) = scrut_ty else {
+                            return Err(TranspileError::InvalidIr(format!(
+                                "br_on_non_null expects Option type, got {scrut_ty:?}"
+                            )));
+                        };
+                        let target = Self::resolve_target(targets, *relative_depth)?;
+                        let some_var = self.fresh("_nn");
+                        let some_branch = self.emit_jump(
+                            target,
+                            Some((Expr::Var(some_var.clone()), (*inner_ty).clone())),
+                            &state.locals,
+                        );
+                        let none_branch =
+                            self.lift_stmts(rest, state, targets, fallthrough, outer_reads)?;
+                        return Ok(fold_bindings(
+                            binds,
+                            Expr::MatchOption {
+                                scrutinee: Box::new(scrutinee),
+                                none_branch: Box::new(none_branch),
+                                some_var,
+                                some_ty: *inner_ty,
+                                some_branch: Box::new(some_branch),
+                                result_ty: self.func_ret_ty.clone(),
+                            },
+                        ));
+                    }
+                    Operator::BrOnCast {
+                        relative_depth,
+                        to_ref_type,
+                        ..
+                    } => {
+                        let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
+                        let to_ty = self.ctx.lift_ref_type(*to_ref_type)?;
+                        let scrut_bound =
+                            self.bind_if_nontrivial(scrutinee, scrut_ty.clone(), "_cast", &mut binds);
+                        let target = Self::resolve_target(targets, *relative_depth)?;
+                        let bind_var = self.fresh("_sub");
+                        let (variant_name, case_name, bind_ty) =
+                            self.extract_variant_cast(&scrut_ty, &to_ty)?;
+                        let matched_branch = self.emit_jump(
+                            target,
+                            Some((Expr::Var(bind_var.clone()), bind_ty.clone())),
+                            &state.locals,
+                        );
+                        state.stack.push((scrut_bound.clone(), scrut_ty.clone()));
+                        let fallback_branch =
+                            self.lift_stmts(rest, state, targets, fallthrough, outer_reads)?;
+                        let expr = if matches!(scrut_ty, Ty::Option(_)) {
+                            let inner_var = self.fresh("_nv");
+                            Expr::MatchOption {
+                                scrutinee: Box::new(scrut_bound),
+                                none_branch: Box::new(fallback_branch.clone()),
+                                some_var: inner_var.clone(),
+                                some_ty: Ty::Variant(variant_name.clone()),
+                                some_branch: Box::new(Expr::MatchVariantCase {
+                                    variant_name,
+                                    case_name,
+                                    scrutinee: Box::new(Expr::Var(inner_var)),
+                                    bind_var,
+                                    bind_ty,
+                                    matched_branch: Box::new(matched_branch),
+                                    fallback_branch: Box::new(fallback_branch),
+                                    result_ty: self.func_ret_ty.clone(),
+                                }),
+                                result_ty: self.func_ret_ty.clone(),
+                            }
+                        } else {
+                            Expr::MatchVariantCase {
+                                variant_name,
+                                case_name,
+                                scrutinee: Box::new(scrut_bound),
+                                bind_var,
+                                bind_ty,
+                                matched_branch: Box::new(matched_branch),
+                                fallback_branch: Box::new(fallback_branch),
+                                result_ty: self.func_ret_ty.clone(),
+                            }
+                        };
+                        return Ok(fold_bindings(binds, expr));
+                    }
                     other => {
                         self.step_simple_op(other, &mut state, &mut binds)?;
                     }
@@ -1150,16 +1684,41 @@ impl FuncLifter<'_> {
             idx += 1;
         }
 
-        // Implicit fallthrough at end of slice jumps to `fallthrough`.
         let val = if matches!(fallthrough.branch_result_ty(), Ty::Unit) {
             None
         } else {
-            Some(pop_val(&mut state.stack)?.0)
+            Some(pop_val(&mut state.stack)?)
         };
         Ok(fold_bindings(
             binds,
-            Self::emit_jump(fallthrough, val, &state.locals),
+            self.emit_jump(fallthrough, val, &state.locals),
         ))
+    }
+
+    fn extract_variant_cast(
+        &self,
+        scrut_ty: &Ty,
+        to_ty: &Ty,
+    ) -> Result<(String, String, Ty), TranspileError> {
+        let base_ty = match scrut_ty {
+            Ty::Option(inner) => inner.as_ref(),
+            other => other,
+        };
+        let target_ty = match to_ty {
+            Ty::Option(inner) => inner.as_ref(),
+            other => other,
+        };
+        match (base_ty, target_ty) {
+            (Ty::Variant(vname), Ty::Struct(sub))
+                if self.ctx.struct_to_variant.get(sub).is_some_and(|v| v == vname) =>
+            {
+                Ok((vname.clone(), sub.clone(), Ty::Struct(sub.clone())))
+            }
+            _ => Err(TranspileError::Unsupported {
+                feature: "complex-subtyping",
+                detail: format!("unsupported cast from {scrut_ty:?} to {to_ty:?}"),
+            }),
+        }
     }
 
     fn lift_direct_branch(
@@ -1206,7 +1765,6 @@ impl FuncLifter<'_> {
             .filter(|l| live_reads.contains(l))
             .collect();
 
-        // Tail-position optimization: alias fallthrough target directly when nothing follows.
         if rest.is_empty()
             && state.stack.is_empty()
             && live_mutated.is_empty()
@@ -1285,7 +1843,6 @@ impl FuncLifter<'_> {
             .filter(|l| body_reads.contains(l) || live_reads.contains(l))
             .collect();
 
-        // Build post-loop continuation (or alias `fallthrough` directly in tail position).
         let (exit_cont, exit_target) = if rest.is_empty()
             && state.stack.is_empty()
             && live_mutated.is_empty()
@@ -1501,22 +2058,32 @@ impl FuncLifter<'_> {
             }
             Operator::LocalSet { local_index } => {
                 let (expr, ty) = pop_val(&mut state.stack)?;
+                let slot_ty = state
+                    .locals
+                    .get(*local_index as usize)
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        TranspileError::InvalidIr(format!("unknown local {local_index}"))
+                    })?;
+                let coerced = self.ctx.coerce(expr, &ty, &slot_ty);
                 let base = self.local_base_name(*local_index);
-                let bound = self.bind_if_nontrivial(expr, ty.clone(), &base, binds);
-                let slot = state.locals.get_mut(*local_index as usize).ok_or_else(|| {
-                    TranspileError::InvalidIr(format!("unknown local {local_index}"))
-                })?;
-                *slot = (bound, ty);
+                let bound = self.bind_if_nontrivial(coerced, slot_ty.clone(), &base, binds);
+                state.locals[*local_index as usize] = (bound, slot_ty);
             }
             Operator::LocalTee { local_index } => {
                 let (expr, ty) = pop_val(&mut state.stack)?;
+                let slot_ty = state
+                    .locals
+                    .get(*local_index as usize)
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        TranspileError::InvalidIr(format!("unknown local {local_index}"))
+                    })?;
+                let coerced = self.ctx.coerce(expr, &ty, &slot_ty);
                 let base = self.local_base_name(*local_index);
-                let bound = self.bind_if_nontrivial(expr, ty.clone(), &base, binds);
-                let slot = state.locals.get_mut(*local_index as usize).ok_or_else(|| {
-                    TranspileError::InvalidIr(format!("unknown local {local_index}"))
-                })?;
-                *slot = (bound.clone(), ty.clone());
-                state.stack.push((bound, ty));
+                let bound = self.bind_if_nontrivial(coerced, slot_ty.clone(), &base, binds);
+                state.locals[*local_index as usize] = (bound.clone(), slot_ty.clone());
+                state.stack.push((bound, slot_ty));
             }
             Operator::I32Const { value } => {
                 state.stack.push((
@@ -1647,8 +2214,9 @@ impl FuncLifter<'_> {
             Operator::StructNew { struct_type_index } => {
                 let sdef = self.ctx.struct_def(*struct_type_index)?;
                 let mut fields = Vec::with_capacity(sdef.fields.len());
-                for _ in 0..sdef.fields.len() {
-                    fields.push(pop_val(&mut state.stack)?.0);
+                for fdef in sdef.fields.iter().rev() {
+                    let (expr, ety) = pop_val(&mut state.stack)?;
+                    fields.push(self.ctx.coerce(expr, &ety, &fdef.ty));
                 }
                 fields.reverse();
                 state.stack.push((
@@ -1670,7 +2238,16 @@ impl FuncLifter<'_> {
                         sdef.name
                     ))
                 })?;
-                let (target, _) = pop_val(&mut state.stack)?;
+                let (target, target_ty) = pop_val(&mut state.stack)?;
+                let target = if let Ty::Option(inner) = target_ty {
+                    self.can_trap = true;
+                    Expr::UnwrapNonNull {
+                        elem_ty: *inner,
+                        target: Box::new(target),
+                    }
+                } else {
+                    target
+                };
                 state.stack.push((
                     Expr::StructGet {
                         struct_name: sdef.name.clone(),
@@ -1678,6 +2255,198 @@ impl FuncLifter<'_> {
                         target: Box::new(target),
                     },
                     fdef.ty.clone(),
+                ));
+            }
+
+            Operator::ArrayNew { array_type_index } => {
+                let elem_ty = self.ctx.array_elem_ty(*array_type_index)?.clone();
+                let (len, _) = pop_val(&mut state.stack)?;
+                let (init, init_ty) = pop_val(&mut state.stack)?;
+                let init = self.ctx.coerce(init, &init_ty, &elem_ty);
+                state.stack.push((
+                    Expr::ArrayNew {
+                        elem_ty: elem_ty.clone(),
+                        init: Box::new(init),
+                        len: Box::new(len),
+                    },
+                    Ty::Array(Box::new(elem_ty)),
+                ));
+            }
+            Operator::ArrayNewDefault { array_type_index } => {
+                let elem_ty = self.ctx.array_elem_ty(*array_type_index)?.clone();
+                let (len, _) = pop_val(&mut state.stack)?;
+                let init = match &elem_ty {
+                    Ty::I32 => Expr::IntLit {
+                        width: IntWidth::I32,
+                        value: 0,
+                    },
+                    Ty::I64 => Expr::IntLit {
+                        width: IntWidth::I64,
+                        value: 0,
+                    },
+                    Ty::Option(inner) => Expr::None {
+                        elem_ty: (**inner).clone(),
+                    },
+                    other => {
+                        return Err(TranspileError::Unsupported {
+                            feature: "array-new-default",
+                            detail: format!("no default value for array element type {other:?}"),
+                        });
+                    }
+                };
+                state.stack.push((
+                    Expr::ArrayNew {
+                        elem_ty: elem_ty.clone(),
+                        init: Box::new(init),
+                        len: Box::new(len),
+                    },
+                    Ty::Array(Box::new(elem_ty)),
+                ));
+            }
+            Operator::ArrayNewFixed {
+                array_type_index,
+                array_size,
+            } => {
+                let elem_ty = self.ctx.array_elem_ty(*array_type_index)?.clone();
+                let mut elements = Vec::with_capacity(*array_size as usize);
+                for _ in 0..*array_size {
+                    let (el, ety) = pop_val(&mut state.stack)?;
+                    elements.push(self.ctx.coerce(el, &ety, &elem_ty));
+                }
+                elements.reverse();
+                state.stack.push((
+                    Expr::ArrayNewFixed {
+                        elem_ty: elem_ty.clone(),
+                        elements,
+                    },
+                    Ty::Array(Box::new(elem_ty)),
+                ));
+            }
+            Operator::ArrayGet { array_type_index } => {
+                self.can_trap = true;
+                let elem_ty = self.ctx.array_elem_ty(*array_type_index)?.clone();
+                let (index, _) = pop_val(&mut state.stack)?;
+                let (array, array_ty) = pop_val(&mut state.stack)?;
+                let array = if let Ty::Option(inner) = array_ty {
+                    Expr::UnwrapNonNull {
+                        elem_ty: *inner,
+                        target: Box::new(array),
+                    }
+                } else {
+                    array
+                };
+                state.stack.push((
+                    Expr::ArrayGet {
+                        elem_ty: elem_ty.clone(),
+                        array: Box::new(array),
+                        index: Box::new(index),
+                    },
+                    elem_ty,
+                ));
+            }
+            Operator::ArrayLen => {
+                let (array, array_ty) = pop_val(&mut state.stack)?;
+                let array = if let Ty::Option(inner) = array_ty {
+                    self.can_trap = true;
+                    Expr::UnwrapNonNull {
+                        elem_ty: *inner,
+                        target: Box::new(array),
+                    }
+                } else {
+                    array
+                };
+                state.stack.push((
+                    Expr::ArrayLen {
+                        array: Box::new(array),
+                    },
+                    Ty::I32,
+                ));
+            }
+
+            Operator::RefNull { hty } => {
+                let elem_ty = self.ctx.lift_heap_type(*hty)?;
+                state.stack.push((
+                    Expr::None {
+                        elem_ty: elem_ty.clone(),
+                    },
+                    Ty::Option(Box::new(elem_ty)),
+                ));
+            }
+            Operator::RefIsNull => {
+                let (target, _) = pop_val(&mut state.stack)?;
+                state
+                    .stack
+                    .push((Expr::IsNull(Box::new(target)), Ty::I32));
+            }
+            Operator::RefAsNonNull => {
+                self.can_trap = true;
+                let (target, target_ty) = pop_val(&mut state.stack)?;
+                let Ty::Option(inner) = target_ty else {
+                    return Err(TranspileError::InvalidIr(format!(
+                        "ref.as_non_null expects Option type, got {target_ty:?}"
+                    )));
+                };
+                state.stack.push((
+                    Expr::UnwrapNonNull {
+                        elem_ty: (*inner).clone(),
+                        target: Box::new(target),
+                    },
+                    *inner,
+                ));
+            }
+            Operator::RefTestNonNull { hty } => {
+                let target_ty = self.ctx.lift_heap_type(*hty)?;
+                let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
+                let (variant_name, case_name, _) =
+                    self.extract_variant_cast(&scrut_ty, &target_ty)?;
+                let expr = if matches!(scrut_ty, Ty::Option(_)) {
+                    let v = self.fresh("_nv");
+                    Expr::MatchOption {
+                        scrutinee: Box::new(scrutinee),
+                        none_branch: Box::new(Expr::IntLit {
+                            width: IntWidth::I32,
+                            value: 0,
+                        }),
+                        some_var: v.clone(),
+                        some_ty: Ty::Variant(variant_name.clone()),
+                        some_branch: Box::new(Expr::VariantTest {
+                            variant_name,
+                            case_name,
+                            target: Box::new(Expr::Var(v)),
+                        }),
+                        result_ty: Ty::I32,
+                    }
+                } else {
+                    Expr::VariantTest {
+                        variant_name,
+                        case_name,
+                        target: Box::new(scrutinee),
+                    }
+                };
+                state.stack.push((expr, Ty::I32));
+            }
+            Operator::RefCastNonNull { hty } => {
+                self.can_trap = true;
+                let target_ty = self.ctx.lift_heap_type(*hty)?;
+                let (scrutinee, scrut_ty) = pop_val(&mut state.stack)?;
+                let (variant_name, case_name, res_ty) =
+                    self.extract_variant_cast(&scrut_ty, &target_ty)?;
+                let target = if let Ty::Option(inner) = scrut_ty {
+                    Expr::UnwrapNonNull {
+                        elem_ty: *inner,
+                        target: Box::new(scrutinee),
+                    }
+                } else {
+                    scrutinee
+                };
+                state.stack.push((
+                    Expr::VariantCast {
+                        variant_name,
+                        case_name,
+                        target: Box::new(target),
+                        result_ty: res_ty.clone(),
+                    },
+                    res_ty,
                 ));
             }
 
@@ -1690,8 +2459,9 @@ impl FuncLifter<'_> {
                         TranspileError::InvalidIr(format!("unknown call target {function_index}"))
                     })?;
                 let mut args = Vec::with_capacity(callee.sig.params.len());
-                for _ in 0..callee.sig.params.len() {
-                    args.push(pop_val(&mut state.stack)?.0);
+                for pty in callee.sig.params.iter().rev() {
+                    let (arg, aty) = pop_val(&mut state.stack)?;
+                    args.push(self.ctx.coerce(arg, &aty, pty));
                 }
                 args.reverse();
                 let call_expr = match callee.kind {
@@ -1732,7 +2502,6 @@ impl FuncLifter<'_> {
     }
 }
 
-/// Drops dead continuations, inlines single-use continuations, and emits `LetFun` otherwise.
 fn finalize_cont(
     name: String,
     params: Vec<(String, Ty)>,
@@ -1755,12 +2524,17 @@ fn finalize_cont(
 
 fn count_cont_calls(expr: &Expr, target: &str) -> usize {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => 0,
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } | Expr::None { .. } => {
+            0
+        }
         Expr::CallCont { cont, args } => {
             usize::from(cont == target)
                 + args.iter().map(|a| count_cont_calls(a, target)).sum::<usize>()
         }
-        Expr::Call { args, .. } | Expr::EffectCall { args, .. } => {
+        Expr::Call { args, .. }
+        | Expr::CallLoop { args, .. }
+        | Expr::EffectCall { args, .. }
+        | Expr::ArrayNewFixed { elements: args, .. } => {
             args.iter().map(|a| count_cont_calls(a, target)).sum()
         }
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
@@ -1772,11 +2546,34 @@ fn count_cont_calls(expr: &Expr, target: &str) -> usize {
         Expr::LetFix {
             loop_body, body, ..
         } => count_cont_calls(loop_body, target) + count_cont_calls(body, target),
-        Expr::CallLoop { args, .. } => args.iter().map(|a| count_cont_calls(a, target)).sum(),
-        Expr::BinOp { lhs, rhs, .. } => {
-            count_cont_calls(lhs, target) + count_cont_calls(rhs, target)
+        Expr::BinOp { lhs, rhs, .. }
+        | Expr::ArrayNew {
+            init: lhs,
+            len: rhs,
+            ..
         }
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => count_cont_calls(operand, target),
+        | Expr::ArrayGet {
+            array: lhs,
+            index: rhs,
+            ..
+        } => count_cont_calls(lhs, target) + count_cont_calls(rhs, target),
+        Expr::UnOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::ArrayLen { array: operand }
+        | Expr::Some(operand)
+        | Expr::IsNull(operand)
+        | Expr::UnwrapNonNull {
+            target: operand, ..
+        }
+        | Expr::VariantTest {
+            target: operand, ..
+        }
+        | Expr::VariantCast {
+            target: operand, ..
+        } => count_cont_calls(operand, target),
+        Expr::VariantNew { payload, .. } => payload
+            .as_ref()
+            .map_or(0, |p| count_cont_calls(p, target)),
         Expr::If {
             cond,
             then_branch,
@@ -1786,6 +2583,26 @@ fn count_cont_calls(expr: &Expr, target: &str) -> usize {
             count_cont_calls(cond, target)
                 + count_cont_calls(then_branch, target)
                 + count_cont_calls(else_branch, target)
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            count_cont_calls(scrutinee, target)
+                + count_cont_calls(none_branch, target)
+                + count_cont_calls(some_branch, target)
+        }
+        Expr::MatchVariantCase {
+            scrutinee,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            count_cont_calls(scrutinee, target)
+                + count_cont_calls(matched_branch, target)
+                + count_cont_calls(fallback_branch, target)
         }
         Expr::Switch {
             scrutinee,
@@ -1930,6 +2747,88 @@ fn inline_single_cont(
                 }
             }
         }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_var,
+            some_ty,
+            some_branch,
+            result_ty,
+        } => {
+            if count_cont_calls(&none_branch, target) == 1 {
+                Expr::MatchOption {
+                    scrutinee,
+                    none_branch: Box::new(inline_single_cont(
+                        *none_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    some_var,
+                    some_ty,
+                    some_branch,
+                    result_ty,
+                }
+            } else {
+                Expr::MatchOption {
+                    scrutinee,
+                    none_branch,
+                    some_var,
+                    some_ty,
+                    some_branch: Box::new(inline_single_cont(
+                        *some_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    result_ty,
+                }
+            }
+        }
+        Expr::MatchVariantCase {
+            variant_name,
+            case_name,
+            scrutinee,
+            bind_var,
+            bind_ty,
+            matched_branch,
+            fallback_branch,
+            result_ty,
+        } => {
+            if count_cont_calls(&matched_branch, target) == 1 {
+                Expr::MatchVariantCase {
+                    variant_name,
+                    case_name,
+                    scrutinee,
+                    bind_var,
+                    bind_ty,
+                    matched_branch: Box::new(inline_single_cont(
+                        *matched_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    fallback_branch,
+                    result_ty,
+                }
+            } else {
+                Expr::MatchVariantCase {
+                    variant_name,
+                    case_name,
+                    scrutinee,
+                    bind_var,
+                    bind_ty,
+                    matched_branch,
+                    fallback_branch: Box::new(inline_single_cont(
+                        *fallback_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    result_ty,
+                }
+            }
+        }
         Expr::Switch {
             scrutinee,
             mut cases,
@@ -2018,23 +2917,21 @@ fn operator_category(op: &Operator<'_>) -> &'static str {
         | Operator::MemoryGrow { .. }
         | Operator::MemoryCopy { .. }
         | Operator::MemoryFill { .. } => "linear-memory",
-        Operator::Loop { .. } => "loop",
         Operator::CallIndirect { .. } => "indirect-call",
         Operator::GlobalGet { .. } | Operator::GlobalSet { .. } => "globals",
-        Operator::StructSet { .. } => "mutable-struct-field",
-        Operator::ArrayNew { .. }
-        | Operator::ArrayGet { .. }
-        | Operator::ArraySet { .. }
-        | Operator::ArrayLen => "wasmgc-array",
+        Operator::StructSet { .. } | Operator::ArraySet { .. } => "mutable-gc-field",
+        Operator::ArrayCopy { .. }
+        | Operator::ArrayFill { .. }
+        | Operator::ArrayGetS { .. }
+        | Operator::ArrayGetU { .. } => "wasmgc-array-op",
         _ => "instruction",
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pass 3: Effect propagation, trap propagation, and monadic trap lowering.
+// Pass 3: Effect propagation, recursion/fuel detection, trap propagation & lowering.
 // ---------------------------------------------------------------------------
 
-/// Fixed-point propagation of `uses_effects` across internal function calls.
 fn propagate_effects(functions: &mut [FuncDef]) {
     let mut effectful: HashSet<String> = functions
         .iter()
@@ -2045,7 +2942,7 @@ fn propagate_effects(functions: &mut [FuncDef]) {
     loop {
         let mut changed = false;
         for func in functions.iter_mut() {
-            if !func.uses_effects && expr_calls_any(&func.body, &effectful) {
+            if !func.uses_effects && expr_calls_any(&func.body, &effectful, true) {
                 func.uses_effects = true;
                 effectful.insert(func.name.clone());
                 changed = true;
@@ -2057,38 +2954,99 @@ fn propagate_effects(functions: &mut [FuncDef]) {
     }
 }
 
-fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
+fn expr_calls_any(expr: &Expr, targets: &HashSet<String>, match_effects: bool) -> bool {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => false,
-        Expr::EffectCall { .. } => true,
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } | Expr::None { .. } => {
+            false
+        }
+        Expr::EffectCall { args, .. } => {
+            match_effects || args.iter().any(|a| expr_calls_any(a, targets, match_effects))
+        }
         Expr::Call { func, args } => {
-            targets.contains(func) || args.iter().any(|a| expr_calls_any(a, targets))
+            targets.contains(func)
+                || args
+                    .iter()
+                    .any(|a| expr_calls_any(a, targets, match_effects))
         }
-        Expr::CallCont { args, .. } | Expr::CallLoop { args, .. } => {
-            args.iter().any(|a| expr_calls_any(a, targets))
-        }
+        Expr::CallCont { args, .. }
+        | Expr::CallLoop { args, .. }
+        | Expr::ArrayNewFixed { elements: args, .. } => args
+            .iter()
+            .any(|a| expr_calls_any(a, targets, match_effects)),
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
-            expr_calls_any(value, targets) || expr_calls_any(body, targets)
+            expr_calls_any(value, targets, match_effects)
+                || expr_calls_any(body, targets, match_effects)
         }
         Expr::LetFun { fun_body, body, .. } => {
-            expr_calls_any(fun_body, targets) || expr_calls_any(body, targets)
+            expr_calls_any(fun_body, targets, match_effects)
+                || expr_calls_any(body, targets, match_effects)
         }
         Expr::LetFix {
             loop_body, body, ..
-        } => expr_calls_any(loop_body, targets) || expr_calls_any(body, targets),
-        Expr::BinOp { lhs, rhs, .. } => {
-            expr_calls_any(lhs, targets) || expr_calls_any(rhs, targets)
+        } => {
+            expr_calls_any(loop_body, targets, match_effects)
+                || expr_calls_any(body, targets, match_effects)
         }
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any(operand, targets),
+        Expr::BinOp { lhs, rhs, .. }
+        | Expr::ArrayNew {
+            init: lhs,
+            len: rhs,
+            ..
+        }
+        | Expr::ArrayGet {
+            array: lhs,
+            index: rhs,
+            ..
+        } => {
+            expr_calls_any(lhs, targets, match_effects)
+                || expr_calls_any(rhs, targets, match_effects)
+        }
+        Expr::UnOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::ArrayLen { array: operand }
+        | Expr::Some(operand)
+        | Expr::IsNull(operand)
+        | Expr::UnwrapNonNull {
+            target: operand, ..
+        }
+        | Expr::VariantTest {
+            target: operand, ..
+        }
+        | Expr::VariantCast {
+            target: operand, ..
+        } => expr_calls_any(operand, targets, match_effects),
+        Expr::VariantNew { payload, .. } => payload
+            .as_ref()
+            .is_some_and(|p| expr_calls_any(p, targets, match_effects)),
         Expr::If {
             cond,
             then_branch,
             else_branch,
             ..
         } => {
-            expr_calls_any(cond, targets)
-                || expr_calls_any(then_branch, targets)
-                || expr_calls_any(else_branch, targets)
+            expr_calls_any(cond, targets, match_effects)
+                || expr_calls_any(then_branch, targets, match_effects)
+                || expr_calls_any(else_branch, targets, match_effects)
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            expr_calls_any(scrutinee, targets, match_effects)
+                || expr_calls_any(none_branch, targets, match_effects)
+                || expr_calls_any(some_branch, targets, match_effects)
+        }
+        Expr::MatchVariantCase {
+            scrutinee,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            expr_calls_any(scrutinee, targets, match_effects)
+                || expr_calls_any(matched_branch, targets, match_effects)
+                || expr_calls_any(fallback_branch, targets, match_effects)
         }
         Expr::Switch {
             scrutinee,
@@ -2096,19 +3054,22 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
             default,
             ..
         } => {
-            expr_calls_any(scrutinee, targets)
-                || cases.iter().any(|c| expr_calls_any(c, targets))
-                || expr_calls_any(default, targets)
+            expr_calls_any(scrutinee, targets, match_effects)
+                || cases
+                    .iter()
+                    .any(|c| expr_calls_any(c, targets, match_effects))
+                || expr_calls_any(default, targets, match_effects)
         }
-        Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any(f, targets)),
-        Expr::StructGet { target, .. } => expr_calls_any(target, targets),
+        Expr::StructNew { fields, .. } => fields
+            .iter()
+            .any(|f| expr_calls_any(f, targets, match_effects)),
+        Expr::StructGet { target, .. } => expr_calls_any(target, targets, match_effects),
     }
 }
 
-/// Collects all module-level functions directly called inside `expr`.
 fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => {}
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } | Expr::None { .. } => {}
         Expr::Call { func, args } => {
             out.insert(func.clone());
             for a in args {
@@ -2117,7 +3078,8 @@ fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
         }
         Expr::CallCont { args, .. }
         | Expr::CallLoop { args, .. }
-        | Expr::EffectCall { args, .. } => {
+        | Expr::EffectCall { args, .. }
+        | Expr::ArrayNewFixed { elements: args, .. } => {
             for a in args {
                 collect_direct_calls(a, out);
             }
@@ -2136,11 +3098,39 @@ fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
             collect_direct_calls(loop_body, out);
             collect_direct_calls(body, out);
         }
-        Expr::BinOp { lhs, rhs, .. } => {
+        Expr::BinOp { lhs, rhs, .. }
+        | Expr::ArrayNew {
+            init: lhs,
+            len: rhs,
+            ..
+        }
+        | Expr::ArrayGet {
+            array: lhs,
+            index: rhs,
+            ..
+        } => {
             collect_direct_calls(lhs, out);
             collect_direct_calls(rhs, out);
         }
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => collect_direct_calls(operand, out),
+        Expr::UnOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::ArrayLen { array: operand }
+        | Expr::Some(operand)
+        | Expr::IsNull(operand)
+        | Expr::UnwrapNonNull {
+            target: operand, ..
+        }
+        | Expr::VariantTest {
+            target: operand, ..
+        }
+        | Expr::VariantCast {
+            target: operand, ..
+        } => collect_direct_calls(operand, out),
+        Expr::VariantNew { payload, .. } => {
+            if let Some(p) = payload {
+                collect_direct_calls(p, out);
+            }
+        }
         Expr::If {
             cond,
             then_branch,
@@ -2150,6 +3140,26 @@ fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
             collect_direct_calls(cond, out);
             collect_direct_calls(then_branch, out);
             collect_direct_calls(else_branch, out);
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            collect_direct_calls(scrutinee, out);
+            collect_direct_calls(none_branch, out);
+            collect_direct_calls(some_branch, out);
+        }
+        Expr::MatchVariantCase {
+            scrutinee,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            collect_direct_calls(scrutinee, out);
+            collect_direct_calls(matched_branch, out);
+            collect_direct_calls(fallback_branch, out);
         }
         Expr::Switch {
             scrutinee,
@@ -2172,8 +3182,6 @@ fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-/// Detects direct and mutual recursion via call-graph reachability.
-/// Marks every function in a cycle with `is_recursive = true`, `uses_fuel = true`, `can_trap = true`.
 fn detect_recursion(functions: &mut [FuncDef]) {
     let mut call_graph: HashMap<String, HashSet<String>> = HashMap::with_capacity(functions.len());
     for func in functions.iter() {
@@ -2212,7 +3220,6 @@ fn detect_recursion(functions: &mut [FuncDef]) {
     }
 }
 
-/// Fixed-point propagation of `uses_fuel` (and implied `can_trap`) across internal calls.
 fn propagate_fuel(functions: &mut [FuncDef]) {
     let mut fueled: HashSet<String> = functions
         .iter()
@@ -2223,7 +3230,7 @@ fn propagate_fuel(functions: &mut [FuncDef]) {
     loop {
         let mut changed = false;
         for func in functions.iter_mut() {
-            if !func.uses_fuel && expr_calls_any_named(&func.body, &fueled) {
+            if !func.uses_fuel && expr_calls_any(&func.body, &fueled, false) {
                 func.uses_fuel = true;
                 func.can_trap = true;
                 fueled.insert(func.name.clone());
@@ -2236,54 +3243,6 @@ fn propagate_fuel(functions: &mut [FuncDef]) {
     }
 }
 
-fn expr_calls_any_named(expr: &Expr, targets: &HashSet<String>) -> bool {
-    match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => false,
-        Expr::Call { func, args } => {
-            targets.contains(func) || args.iter().any(|a| expr_calls_any_named(a, targets))
-        }
-        Expr::CallCont { args, .. }
-        | Expr::CallLoop { args, .. }
-        | Expr::EffectCall { args, .. } => args.iter().any(|a| expr_calls_any_named(a, targets)),
-        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
-            expr_calls_any_named(value, targets) || expr_calls_any_named(body, targets)
-        }
-        Expr::LetFun { fun_body, body, .. } => {
-            expr_calls_any_named(fun_body, targets) || expr_calls_any_named(body, targets)
-        }
-        Expr::LetFix {
-            loop_body, body, ..
-        } => expr_calls_any_named(loop_body, targets) || expr_calls_any_named(body, targets),
-        Expr::BinOp { lhs, rhs, .. } => {
-            expr_calls_any_named(lhs, targets) || expr_calls_any_named(rhs, targets)
-        }
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any_named(operand, targets),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_calls_any_named(cond, targets)
-                || expr_calls_any_named(then_branch, targets)
-                || expr_calls_any_named(else_branch, targets)
-        }
-        Expr::Switch {
-            scrutinee,
-            cases,
-            default,
-            ..
-        } => {
-            expr_calls_any_named(scrutinee, targets)
-                || cases.iter().any(|c| expr_calls_any_named(c, targets))
-                || expr_calls_any_named(default, targets)
-        }
-        Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any_named(f, targets)),
-        Expr::StructGet { target, .. } => expr_calls_any_named(target, targets),
-    }
-}
-
-/// Fixed-point propagation of `can_trap` across internal function calls.
 fn propagate_traps(functions: &mut [FuncDef]) {
     let mut trapping: HashSet<String> = functions
         .iter()
@@ -2308,8 +3267,11 @@ fn propagate_traps(functions: &mut [FuncDef]) {
 
 fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit => false,
-        Expr::Trap { .. } => true,
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::None { .. } => false,
+        Expr::Trap { .. }
+        | Expr::ArrayGet { .. }
+        | Expr::UnwrapNonNull { .. }
+        | Expr::VariantCast { .. } => true,
         Expr::BinOp { op, lhs, rhs, .. } => {
             op.can_trap()
                 || expr_calls_any_trap(lhs, trapping)
@@ -2320,7 +3282,8 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
         }
         Expr::CallCont { args, .. }
         | Expr::CallLoop { args, .. }
-        | Expr::EffectCall { args, .. } => {
+        | Expr::EffectCall { args, .. }
+        | Expr::ArrayNewFixed { elements: args, .. } => {
             args.iter().any(|a| expr_calls_any_trap(a, trapping))
         }
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
@@ -2332,7 +3295,20 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
         Expr::LetFix {
             loop_body, body, ..
         } => expr_calls_any_trap(loop_body, trapping) || expr_calls_any_trap(body, trapping),
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any_trap(operand, trapping),
+        Expr::ArrayNew { init, len, .. } => {
+            expr_calls_any_trap(init, trapping) || expr_calls_any_trap(len, trapping)
+        }
+        Expr::UnOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::ArrayLen { array: operand }
+        | Expr::Some(operand)
+        | Expr::IsNull(operand)
+        | Expr::VariantTest {
+            target: operand, ..
+        } => expr_calls_any_trap(operand, trapping),
+        Expr::VariantNew { payload, .. } => payload
+            .as_ref()
+            .is_some_and(|p| expr_calls_any_trap(p, trapping)),
         Expr::If {
             cond,
             then_branch,
@@ -2342,6 +3318,26 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
             expr_calls_any_trap(cond, trapping)
                 || expr_calls_any_trap(then_branch, trapping)
                 || expr_calls_any_trap(else_branch, trapping)
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            expr_calls_any_trap(scrutinee, trapping)
+                || expr_calls_any_trap(none_branch, trapping)
+                || expr_calls_any_trap(some_branch, trapping)
+        }
+        Expr::MatchVariantCase {
+            scrutinee,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            expr_calls_any_trap(scrutinee, trapping)
+                || expr_calls_any_trap(matched_branch, trapping)
+                || expr_calls_any_trap(fallback_branch, trapping)
         }
         Expr::Switch {
             scrutinee,
@@ -2358,8 +3354,6 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
     }
 }
 
-/// Lowers every function with `can_trap == true` into explicit `WasmRes` monadic form.
-/// Non-trapping functions are left completely untouched.
 fn lower_traps(functions: &mut [FuncDef]) {
     let trapping_funcs: HashSet<String> = functions
         .iter()
@@ -2404,14 +3398,16 @@ impl TrapLowerCtx<'_> {
             | Expr::Ok(_)
             | Expr::TryLet { .. }
             | Expr::CallCont { .. }
-            | Expr::CallLoop { .. } => true,
+            | Expr::CallLoop { .. }
+            | Expr::ArrayGet { .. }
+            | Expr::UnwrapNonNull { .. }
+            | Expr::VariantCast { .. } => true,
             Expr::BinOp { op, .. } => op.can_trap(),
             Expr::Call { func, .. } => self.trapping_funcs.contains(func),
             _ => false,
         }
     }
 
-    /// Lowers an expression in tail position so its result has type `WasmRes T`.
     fn lower_monadic(&mut self, expr: Expr) -> Expr {
         match expr {
             Expr::Let {
@@ -2498,6 +3494,54 @@ impl TrapLowerCtx<'_> {
                 };
                 wrap_try_binds(binds, tail)
             }
+            Expr::MatchOption {
+                scrutinee,
+                none_branch,
+                some_var,
+                some_ty,
+                some_branch,
+                result_ty,
+            } => {
+                let mut binds = Vec::new();
+                let pure_scrut = self.lower_pure(*scrutinee, &mut binds);
+                let mon_none = self.lower_monadic(*none_branch);
+                let mon_some = self.lower_monadic(*some_branch);
+                let tail = Expr::MatchOption {
+                    scrutinee: Box::new(pure_scrut),
+                    none_branch: Box::new(mon_none),
+                    some_var,
+                    some_ty,
+                    some_branch: Box::new(mon_some),
+                    result_ty,
+                };
+                wrap_try_binds(binds, tail)
+            }
+            Expr::MatchVariantCase {
+                variant_name,
+                case_name,
+                scrutinee,
+                bind_var,
+                bind_ty,
+                matched_branch,
+                fallback_branch,
+                result_ty,
+            } => {
+                let mut binds = Vec::new();
+                let pure_scrut = self.lower_pure(*scrutinee, &mut binds);
+                let mon_matched = self.lower_monadic(*matched_branch);
+                let mon_fallback = self.lower_monadic(*fallback_branch);
+                let tail = Expr::MatchVariantCase {
+                    variant_name,
+                    case_name,
+                    scrutinee: Box::new(pure_scrut),
+                    bind_var,
+                    bind_ty,
+                    matched_branch: Box::new(mon_matched),
+                    fallback_branch: Box::new(mon_fallback),
+                    result_ty,
+                };
+                wrap_try_binds(binds, tail)
+            }
             Expr::Switch {
                 scrutinee,
                 cases,
@@ -2551,6 +3595,40 @@ impl TrapLowerCtx<'_> {
                     rhs: Box::new(rhs),
                 }
             }
+            Expr::ArrayGet {
+                elem_ty,
+                array,
+                index,
+            } => {
+                let array = self.lower_pure(*array, binds);
+                let index = self.lower_pure(*index, binds);
+                Expr::ArrayGet {
+                    elem_ty,
+                    array: Box::new(array),
+                    index: Box::new(index),
+                }
+            }
+            Expr::UnwrapNonNull { elem_ty, target } => {
+                let target = self.lower_pure(*target, binds);
+                Expr::UnwrapNonNull {
+                    elem_ty,
+                    target: Box::new(target),
+                }
+            }
+            Expr::VariantCast {
+                variant_name,
+                case_name,
+                target,
+                result_ty,
+            } => {
+                let target = self.lower_pure(*target, binds);
+                Expr::VariantCast {
+                    variant_name,
+                    case_name,
+                    target: Box::new(target),
+                    result_ty,
+                }
+            }
             Expr::Call { func, args } => {
                 let args = args
                     .into_iter()
@@ -2576,10 +3654,9 @@ impl TrapLowerCtx<'_> {
         }
     }
 
-    /// Lowers an expression in value position, hoisting any trapping subexpressions into `binds`.
     fn lower_pure(&mut self, expr: Expr, binds: &mut Vec<(String, Ty, Expr)>) -> Expr {
         match expr {
-            Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit => expr,
+            Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::None { .. } => expr,
             Expr::BinOp {
                 op,
                 width,
@@ -2603,13 +3680,104 @@ impl TrapLowerCtx<'_> {
                     node
                 }
             }
-            Expr::UnOp { op, operand } => {
-                let operand = self.lower_pure(*operand, binds);
-                Expr::UnOp {
-                    op,
-                    operand: Box::new(operand),
+            Expr::ArrayNew { elem_ty, init, len } => {
+                let init = self.lower_pure(*init, binds);
+                let len = self.lower_pure(*len, binds);
+                Expr::ArrayNew {
+                    elem_ty,
+                    init: Box::new(init),
+                    len: Box::new(len),
                 }
             }
+            Expr::ArrayNewFixed { elem_ty, elements } => {
+                let elements = elements
+                    .into_iter()
+                    .map(|e| self.lower_pure(e, binds))
+                    .collect();
+                Expr::ArrayNewFixed { elem_ty, elements }
+            }
+            Expr::ArrayGet {
+                elem_ty,
+                array,
+                index,
+            } => {
+                let array = self.lower_pure(*array, binds);
+                let index = self.lower_pure(*index, binds);
+                let name = self.fresh();
+                binds.push((
+                    name.clone(),
+                    elem_ty.clone(),
+                    Expr::ArrayGet {
+                        elem_ty,
+                        array: Box::new(array),
+                        index: Box::new(index),
+                    },
+                ));
+                Expr::Var(name)
+            }
+            Expr::ArrayLen { array } => {
+                let array = self.lower_pure(*array, binds);
+                Expr::ArrayLen {
+                    array: Box::new(array),
+                }
+            }
+            Expr::Some(inner) => Expr::Some(Box::new(self.lower_pure(*inner, binds))),
+            Expr::IsNull(inner) => Expr::IsNull(Box::new(self.lower_pure(*inner, binds))),
+            Expr::UnwrapNonNull { elem_ty, target } => {
+                let target = self.lower_pure(*target, binds);
+                let name = self.fresh();
+                binds.push((
+                    name.clone(),
+                    elem_ty.clone(),
+                    Expr::UnwrapNonNull {
+                        elem_ty,
+                        target: Box::new(target),
+                    },
+                ));
+                Expr::Var(name)
+            }
+            Expr::VariantNew {
+                variant_name,
+                case_name,
+                payload,
+            } => Expr::VariantNew {
+                variant_name,
+                case_name,
+                payload: payload.map(|p| Box::new(self.lower_pure(*p, binds))),
+            },
+            Expr::VariantTest {
+                variant_name,
+                case_name,
+                target,
+            } => Expr::VariantTest {
+                variant_name,
+                case_name,
+                target: Box::new(self.lower_pure(*target, binds)),
+            },
+            Expr::VariantCast {
+                variant_name,
+                case_name,
+                target,
+                result_ty,
+            } => {
+                let target = self.lower_pure(*target, binds);
+                let name = self.fresh();
+                binds.push((
+                    name.clone(),
+                    result_ty.clone(),
+                    Expr::VariantCast {
+                        variant_name,
+                        case_name,
+                        target: Box::new(target),
+                        result_ty,
+                    },
+                ));
+                Expr::Var(name)
+            }
+            Expr::UnOp { op, operand } => Expr::UnOp {
+                op,
+                operand: Box::new(self.lower_pure(*operand, binds)),
+            },
             Expr::Call { func, args } => {
                 let args = args
                     .into_iter()
@@ -2703,6 +3871,92 @@ impl TrapLowerCtx<'_> {
                     }
                 }
             }
+            Expr::MatchOption {
+                scrutinee,
+                none_branch,
+                some_var,
+                some_ty,
+                some_branch,
+                result_ty,
+            } => {
+                if expr_calls_any_trap(&none_branch, self.trapping_funcs)
+                    || expr_calls_any_trap(&some_branch, self.trapping_funcs)
+                {
+                    let scrutinee = self.lower_pure(*scrutinee, binds);
+                    let mon_none = self.lower_monadic(*none_branch);
+                    let mon_some = self.lower_monadic(*some_branch);
+                    let name = self.fresh();
+                    binds.push((
+                        name.clone(),
+                        result_ty.clone(),
+                        Expr::MatchOption {
+                            scrutinee: Box::new(scrutinee),
+                            none_branch: Box::new(mon_none),
+                            some_var,
+                            some_ty,
+                            some_branch: Box::new(mon_some),
+                            result_ty,
+                        },
+                    ));
+                    Expr::Var(name)
+                } else {
+                    let scrutinee = self.lower_pure(*scrutinee, binds);
+                    Expr::MatchOption {
+                        scrutinee: Box::new(scrutinee),
+                        none_branch,
+                        some_var,
+                        some_ty,
+                        some_branch,
+                        result_ty,
+                    }
+                }
+            }
+            Expr::MatchVariantCase {
+                variant_name,
+                case_name,
+                scrutinee,
+                bind_var,
+                bind_ty,
+                matched_branch,
+                fallback_branch,
+                result_ty,
+            } => {
+                if expr_calls_any_trap(&matched_branch, self.trapping_funcs)
+                    || expr_calls_any_trap(&fallback_branch, self.trapping_funcs)
+                {
+                    let scrutinee = self.lower_pure(*scrutinee, binds);
+                    let mon_m = self.lower_monadic(*matched_branch);
+                    let mon_f = self.lower_monadic(*fallback_branch);
+                    let name = self.fresh();
+                    binds.push((
+                        name.clone(),
+                        result_ty.clone(),
+                        Expr::MatchVariantCase {
+                            variant_name,
+                            case_name,
+                            scrutinee: Box::new(scrutinee),
+                            bind_var,
+                            bind_ty,
+                            matched_branch: Box::new(mon_m),
+                            fallback_branch: Box::new(mon_f),
+                            result_ty,
+                        },
+                    ));
+                    Expr::Var(name)
+                } else {
+                    let scrutinee = self.lower_pure(*scrutinee, binds);
+                    Expr::MatchVariantCase {
+                        variant_name,
+                        case_name,
+                        scrutinee: Box::new(scrutinee),
+                        bind_var,
+                        bind_ty,
+                        matched_branch,
+                        fallback_branch,
+                        result_ty,
+                    }
+                }
+            }
             Expr::Let {
                 name,
                 ty,
@@ -2762,16 +4016,16 @@ mod tests {
             Err(TranspileError::Unsupported { feature: "mutable-struct-field", .. })
         ));
 
+        let mut_array_wat = "(module (type $A (array (mut i32))))";
+        assert!(matches!(
+            lift_wat(mut_array_wat),
+            Err(TranspileError::Unsupported { feature: "mutable-struct-field", .. })
+        ));
+
         let mem_import_wat = r#"(module (import "env" "mem" (memory 1)))"#;
         assert!(matches!(
             lift_wat(mem_import_wat),
             Err(TranspileError::Unsupported { feature: "non-function-import", .. })
-        ));
-
-        let array_wat = "(module (type $A (array i32)))";
-        assert!(matches!(
-            lift_wat(array_wat),
-            Err(TranspileError::Unsupported { feature: "wasmgc-array", .. })
         ));
 
         let multi_val_wat = "(module (func (result i32 i32) (i32.const 1) (i32.const 2)))";
@@ -2826,6 +4080,7 @@ mod tests {
             include_str!("../examples/bv_ops.wat"),
             include_str!("../examples/traps_and_conv.wat"),
             include_str!("../examples/control_flow.wat"),
+            include_str!("../examples/loops.wat"),
         ] {
             let module = lift_wat(wat).expect("example should lift and self-validate");
             crate::check::validate_module(&module).expect("re-validation should pass");

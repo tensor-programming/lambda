@@ -20,6 +20,21 @@ pub enum Value {
     Bool(bool),
     /// Unit value.
     Unit,
+    /// UTF-8 string value (WIT).
+    String(String),
+    /// Immutable WasmGC array / WIT `list<T>`.
+    Array(Vec<Value>),
+    /// Nullable WasmGC reference / WIT `option<T>`.
+    Option(Option<Box<Value>>),
+    /// Tagged union / variant value.
+    Variant {
+        /// Variant type name.
+        variant: String,
+        /// Case name.
+        case: String,
+        /// Optional payload value.
+        payload: Option<Box<Value>>,
+    },
     /// Immutable WasmGC struct instance.
     Struct {
         /// Struct type name.
@@ -40,6 +55,12 @@ pub enum EvalTrap {
     Unreachable,
     /// Fuel exhausted in a loop or recursive function.
     OutOfFuel,
+    /// Array access index out of bounds.
+    OutOfBounds,
+    /// Dereference of a null WasmGC reference.
+    NullRef,
+    /// Failed WasmGC subtype cast (`ref.cast`).
+    CastFailure,
 }
 
 /// Default fuel used by [`eval_pure`] and [`eval_with_effects`].
@@ -205,222 +226,563 @@ where
         fuel: usize,
         rec_fuel: usize,
     ) -> Result<Value, EvalError> {
-        match expr {
-            Expr::IntLit { width, value } => Ok(match width {
-                IntWidth::I32 => Value::I32(*value as i32),
-                IntWidth::I64 => Value::I64(*value),
-            }),
-            Expr::Unit => Ok(Value::Unit),
-            Expr::Var(name) => vars
-                .get(name)
-                .cloned()
-                .ok_or_else(|| EvalError::UnboundVar(name.clone())),
-            Expr::Let {
-                name, value, body, ..
-            }
-            | Expr::TryLet {
-                name, value, body, ..
-            } => {
-                let v = self.eval_expr(value, vars, conts, loops, fuel, rec_fuel)?;
-                let mut next = vars.clone();
-                next.insert(name.clone(), v);
-                self.eval_expr(body, &next, conts, loops, fuel, rec_fuel)
-            }
-            Expr::Ok(inner) => self.eval_expr(inner, vars, conts, loops, fuel, rec_fuel),
-            Expr::Trap { kind, .. } => match kind {
-                TrapKind::Unreachable => Err(EvalError::Trap(EvalTrap::Unreachable)),
-                TrapKind::OutOfFuel => Err(EvalError::Trap(EvalTrap::OutOfFuel)),
-            },
-            Expr::BinOp {
-                op,
-                width,
-                lhs,
-                rhs,
-            } => {
-                let l = self.eval_expr(lhs, vars, conts, loops, fuel, rec_fuel)?;
-                let r = self.eval_expr(rhs, vars, conts, loops, fuel, rec_fuel)?;
-                eval_binop(*op, *width, l, r)
-            }
-            Expr::UnOp { op, operand } => {
-                let v = self.eval_expr(operand, vars, conts, loops, fuel, rec_fuel)?;
-                eval_unop(*op, v)
-            }
-            Expr::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                let c = as_i32(self.eval_expr(cond, vars, conts, loops, fuel, rec_fuel)?)?;
-                if c != 0 {
-                    self.eval_expr(then_branch, vars, conts, loops, fuel, rec_fuel)
-                } else {
-                    self.eval_expr(else_branch, vars, conts, loops, fuel, rec_fuel)
+        let mut cur_expr = expr;
+        let mut cur_vars = vars.clone();
+        let mut cur_conts = conts.clone();
+        let mut cur_loops = loops.clone();
+        let mut cur_fuel = fuel;
+
+        loop {
+            match cur_expr {
+                Expr::IntLit { width, value } => {
+                    return Ok(match width {
+                        IntWidth::I32 => Value::I32(*value as i32),
+                        IntWidth::I64 => Value::I64(*value),
+                    });
                 }
-            }
-            Expr::Switch {
-                scrutinee,
-                cases,
-                default,
-                ..
-            } => {
-                let idx = as_i32(self.eval_expr(scrutinee, vars, conts, loops, fuel, rec_fuel)?)?
-                    as u32 as usize;
-                let branch = cases.get(idx).map_or(default.as_ref(), |c| c);
-                self.eval_expr(branch, vars, conts, loops, fuel, rec_fuel)
-            }
-            Expr::LetFun {
-                name,
-                params,
-                fun_body,
-                body,
-                ..
-            } => {
-                let closure = ContClosure {
-                    params: params.iter().map(|(n, _)| n.clone()).collect(),
-                    body: fun_body,
-                    captured_vars: vars.clone(),
-                    captured_conts: conts.clone(),
-                    captured_loops: loops.clone(),
-                };
-                let mut next_conts = conts.clone();
-                next_conts.insert(name.clone(), closure);
-                self.eval_expr(body, vars, &next_conts, loops, fuel, rec_fuel)
-            }
-            Expr::CallCont { cont, args } => {
-                let closure = conts
-                    .get(cont)
-                    .cloned()
-                    .ok_or_else(|| EvalError::UnboundVar(cont.clone()))?;
-                if closure.params.len() != args.len() {
-                    return Err(EvalError::TypeMismatch(format!(
-                        "continuation '{cont}' expects {} args, got {}",
-                        closure.params.len(),
-                        args.len()
-                    )));
+                Expr::Unit => return Ok(Value::Unit),
+                Expr::Var(name) => {
+                    return cur_vars
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| EvalError::UnboundVar(name.clone()));
                 }
-                let mut c_vars = closure.captured_vars;
-                for (pname, arg) in closure.params.iter().zip(args) {
-                    c_vars.insert(
-                        pname.clone(),
-                        self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?,
-                    );
+                Expr::Let {
+                    name, value, body, ..
                 }
-                self.eval_expr(
-                    closure.body,
-                    &c_vars,
-                    &closure.captured_conts,
-                    &closure.captured_loops,
-                    fuel,
+                | Expr::TryLet {
+                    name, value, body, ..
+                } => {
+                    let v = self.eval_expr(
+                        value,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    cur_vars.insert(name.clone(), v);
+                    cur_expr = body;
+                }
+                Expr::Ok(inner) => {
+                    cur_expr = inner;
+                }
+                Expr::Trap { kind, .. } => {
+                    return match kind {
+                        TrapKind::Unreachable => Err(EvalError::Trap(EvalTrap::Unreachable)),
+                        TrapKind::OutOfFuel => Err(EvalError::Trap(EvalTrap::OutOfFuel)),
+                        TrapKind::OutOfBounds => Err(EvalError::Trap(EvalTrap::OutOfBounds)),
+                        TrapKind::NullRef => Err(EvalError::Trap(EvalTrap::NullRef)),
+                        TrapKind::CastFailure => Err(EvalError::Trap(EvalTrap::CastFailure)),
+                    };
+                }
+                Expr::None { .. } => return Ok(Value::Option(None)),
+                Expr::Some(inner) => {
+                    return Ok(Value::Option(Some(Box::new(self.eval_expr(
+                        inner,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?))));
+                }
+                Expr::IsNull(target) => {
+                    return match self.eval_expr(
+                        target,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Option(None) => Ok(Value::I32(1)),
+                        Value::Option(Some(_)) => Ok(Value::I32(0)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected option, got {other:?}"
+                        ))),
+                    };
+                }
+                Expr::UnwrapNonNull { target, .. } => {
+                    return match self.eval_expr(
+                        target,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Option(Some(v)) => Ok(*v),
+                        Value::Option(None) => Err(EvalError::Trap(EvalTrap::NullRef)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected option, got {other:?}"
+                        ))),
+                    };
+                }
+                Expr::ArrayNew { init, len, .. } => {
+                    let val = self.eval_expr(
+                        init,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    let n = as_i32(self.eval_expr(
+                        len,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?)? as u32 as usize;
+                    return Ok(Value::Array(vec![val; n]));
+                }
+                Expr::ArrayNewFixed { elements, .. } => {
+                    let mut out = Vec::with_capacity(elements.len());
+                    for el in elements {
+                        out.push(self.eval_expr(
+                            el,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?);
+                    }
+                    return Ok(Value::Array(out));
+                }
+                Expr::ArrayGet { array, index, .. } => {
+                    let arr = self.eval_expr(
+                        array,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    let idx = as_i32(self.eval_expr(
+                        index,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?)? as u32 as usize;
+                    return match arr {
+                        Value::Array(items) => items
+                            .get(idx)
+                            .cloned()
+                            .ok_or(EvalError::Trap(EvalTrap::OutOfBounds)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected array, got {other:?}"
+                        ))),
+                    };
+                }
+                Expr::ArrayLen { array } => {
+                    return match self.eval_expr(
+                        array,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Array(items) => Ok(Value::I32(items.len() as i32)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected array, got {other:?}"
+                        ))),
+                    };
+                }
+                Expr::MatchOption {
+                    scrutinee,
+                    none_branch,
+                    some_var,
+                    some_branch,
+                    ..
+                } => match self.eval_expr(
+                    scrutinee,
+                    &cur_vars,
+                    &cur_conts,
+                    &cur_loops,
+                    cur_fuel,
                     rec_fuel,
-                )
-            }
-            Expr::LetFix {
-                name,
-                params,
-                loop_body,
-                body,
-                ..
-            } => {
-                let closure = LoopClosure {
-                    name: name.clone(),
-                    params: params.iter().map(|(n, _)| n.clone()).collect(),
-                    body: loop_body,
-                    captured_vars: vars.clone(),
-                    captured_conts: conts.clone(),
-                    captured_loops: loops.clone(),
-                };
-                let mut next_loops = loops.clone();
-                next_loops.insert(name.clone(), closure);
-                self.eval_expr(body, vars, conts, &next_loops, fuel, rec_fuel)
-            }
-            Expr::CallLoop { loop_name, args } => {
-                if fuel == 0 {
-                    return Err(EvalError::Trap(EvalTrap::OutOfFuel));
+                )? {
+                    Value::Option(None) => {
+                        cur_expr = none_branch;
+                    }
+                    Value::Option(Some(v)) => {
+                        cur_vars.insert(some_var.clone(), *v);
+                        cur_expr = some_branch;
+                    }
+                    other => {
+                        return Err(EvalError::TypeMismatch(format!(
+                            "expected option, got {other:?}"
+                        )));
+                    }
+                },
+                Expr::VariantNew {
+                    variant_name,
+                    case_name,
+                    payload,
+                } => {
+                    let payload_val = match payload {
+                        Some(p) => Some(Box::new(self.eval_expr(
+                            p,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?)),
+                        None => None,
+                    };
+                    return Ok(Value::Variant {
+                        variant: variant_name.clone(),
+                        case: case_name.clone(),
+                        payload: payload_val,
+                    });
                 }
-                let closure = loops
-                    .get(loop_name)
-                    .cloned()
-                    .ok_or_else(|| EvalError::UnboundVar(loop_name.clone()))?;
-                if closure.params.len() != args.len() {
-                    return Err(EvalError::TypeMismatch(format!(
-                        "loop '{loop_name}' expects {} args, got {}",
-                        closure.params.len(),
-                        args.len()
-                    )));
+                Expr::VariantTest {
+                    variant_name,
+                    case_name,
+                    target,
+                } => {
+                    return match self.eval_expr(
+                        target,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Variant { variant, case, .. } if variant == *variant_name => {
+                            Ok(Value::I32(i32::from(case == *case_name)))
+                        }
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected variant '{variant_name}', got {other:?}"
+                        ))),
+                    };
                 }
-                let mut l_vars = closure.captured_vars;
-                for (pname, arg) in closure.params.iter().zip(args) {
-                    l_vars.insert(
-                        pname.clone(),
-                        self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?,
-                    );
+                Expr::VariantCast {
+                    variant_name,
+                    case_name,
+                    target,
+                    ..
+                } => {
+                    return match self.eval_expr(
+                        target,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Variant {
+                            variant,
+                            case,
+                            payload,
+                        } if variant == *variant_name => {
+                            if case == *case_name {
+                                Ok(payload.map_or(Value::Unit, |p| *p))
+                            } else {
+                                Err(EvalError::Trap(EvalTrap::CastFailure))
+                            }
+                        }
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected variant '{variant_name}', got {other:?}"
+                        ))),
+                    };
                 }
-                let mut l_loops = closure.captured_loops;
-                l_loops.insert(closure.name.clone(), loops[loop_name].clone());
-                self.eval_expr(
-                    closure.body,
-                    &l_vars,
-                    &closure.captured_conts,
-                    &l_loops,
-                    fuel - 1,
+                Expr::MatchVariantCase {
+                    variant_name,
+                    case_name,
+                    scrutinee,
+                    bind_var,
+                    matched_branch,
+                    fallback_branch,
+                    ..
+                } => match self.eval_expr(
+                    scrutinee,
+                    &cur_vars,
+                    &cur_conts,
+                    &cur_loops,
+                    cur_fuel,
                     rec_fuel,
-                )
-            }
-            Expr::StructNew {
-                struct_name,
-                fields,
-            } => {
-                let sdef = self
-                    .module
-                    .structs
-                    .iter()
-                    .find(|s| s.name == *struct_name)
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(format!("unknown struct '{struct_name}'"))
-                    })?;
-                let mut out = Vec::with_capacity(fields.len());
-                for (fdef, fexpr) in sdef.fields.iter().zip(fields) {
-                    out.push((
-                        fdef.name.clone(),
-                        self.eval_expr(fexpr, vars, conts, loops, fuel, rec_fuel)?,
-                    ));
+                )? {
+                    Value::Variant {
+                        variant,
+                        case,
+                        payload,
+                    } if variant == *variant_name => {
+                        if case == *case_name {
+                            cur_vars.insert(bind_var.clone(), payload.map_or(Value::Unit, |p| *p));
+                            cur_expr = matched_branch;
+                        } else {
+                            cur_expr = fallback_branch;
+                        }
+                    }
+                    other => {
+                        return Err(EvalError::TypeMismatch(format!(
+                            "expected variant '{variant_name}', got {other:?}"
+                        )));
+                    }
+                },
+                Expr::BinOp {
+                    op,
+                    width,
+                    lhs,
+                    rhs,
+                } => {
+                    let l = self.eval_expr(
+                        lhs,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    let r = self.eval_expr(
+                        rhs,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    return eval_binop(*op, *width, l, r);
                 }
-                Ok(Value::Struct {
-                    name: struct_name.clone(),
-                    fields: out,
-                })
-            }
-            Expr::StructGet {
-                struct_name,
-                field_name,
-                target,
-            } => match self.eval_expr(target, vars, conts, loops, fuel, rec_fuel)? {
-                Value::Struct { name, fields } if name == *struct_name => fields
-                    .into_iter()
-                    .find_map(|(n, v)| (n == *field_name).then_some(v))
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(format!(
-                            "unknown field '{field_name}' on '{struct_name}'"
-                        ))
-                    }),
-                other => Err(EvalError::TypeMismatch(format!(
-                    "expected struct '{struct_name}', got {other:?}"
-                ))),
-            },
-            Expr::Call { func, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for arg in args {
-                    vals.push(self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?);
+                Expr::UnOp { op, operand } => {
+                    let v = self.eval_expr(
+                        operand,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?;
+                    return eval_unop(*op, v);
                 }
-                self.call_func(func, &vals, rec_fuel)
-            }
-            Expr::EffectCall { effect, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for arg in args {
-                    vals.push(self.eval_expr(arg, vars, conts, loops, fuel, rec_fuel)?);
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let c = as_i32(self.eval_expr(
+                        cond,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?)?;
+                    cur_expr = if c != 0 { then_branch } else { else_branch };
                 }
-                (self.on_effect)(effect, &vals)
+                Expr::Switch {
+                    scrutinee,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    let idx = as_i32(self.eval_expr(
+                        scrutinee,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )?)? as u32 as usize;
+                    cur_expr = cases.get(idx).map_or(default.as_ref(), |c| c);
+                }
+                Expr::LetFun {
+                    name,
+                    params,
+                    fun_body,
+                    body,
+                    ..
+                } => {
+                    let closure = ContClosure {
+                        params: params.iter().map(|(n, _)| n.clone()).collect(),
+                        body: fun_body,
+                        captured_vars: cur_vars.clone(),
+                        captured_conts: cur_conts.clone(),
+                        captured_loops: cur_loops.clone(),
+                    };
+                    cur_conts.insert(name.clone(), closure);
+                    cur_expr = body;
+                }
+                Expr::CallCont { cont, args } => {
+                    let closure = cur_conts
+                        .get(cont)
+                        .cloned()
+                        .ok_or_else(|| EvalError::UnboundVar(cont.clone()))?;
+                    if closure.params.len() != args.len() {
+                        return Err(EvalError::TypeMismatch(format!(
+                            "continuation '{cont}' expects {} args, got {}",
+                            closure.params.len(),
+                            args.len()
+                        )));
+                    }
+                    let mut c_vars = closure.captured_vars;
+                    for (pname, arg) in closure.params.iter().zip(args) {
+                        c_vars.insert(
+                            pname.clone(),
+                            self.eval_expr(
+                                arg,
+                                &cur_vars,
+                                &cur_conts,
+                                &cur_loops,
+                                cur_fuel,
+                                rec_fuel,
+                            )?,
+                        );
+                    }
+                    cur_expr = closure.body;
+                    cur_vars = c_vars;
+                    cur_conts = closure.captured_conts;
+                    cur_loops = closure.captured_loops;
+                }
+                Expr::LetFix {
+                    name,
+                    params,
+                    loop_body,
+                    body,
+                    ..
+                } => {
+                    let closure = LoopClosure {
+                        name: name.clone(),
+                        params: params.iter().map(|(n, _)| n.clone()).collect(),
+                        body: loop_body,
+                        captured_vars: cur_vars.clone(),
+                        captured_conts: cur_conts.clone(),
+                        captured_loops: cur_loops.clone(),
+                    };
+                    cur_loops.insert(name.clone(), closure);
+                    cur_expr = body;
+                }
+                Expr::CallLoop { loop_name, args } => {
+                    if cur_fuel == 0 {
+                        return Err(EvalError::Trap(EvalTrap::OutOfFuel));
+                    }
+                    let closure = cur_loops
+                        .get(loop_name)
+                        .cloned()
+                        .ok_or_else(|| EvalError::UnboundVar(loop_name.clone()))?;
+                    if closure.params.len() != args.len() {
+                        return Err(EvalError::TypeMismatch(format!(
+                            "loop '{loop_name}' expects {} args, got {}",
+                            closure.params.len(),
+                            args.len()
+                        )));
+                    }
+                    let mut l_vars = closure.captured_vars;
+                    for (pname, arg) in closure.params.iter().zip(args) {
+                        l_vars.insert(
+                            pname.clone(),
+                            self.eval_expr(
+                                arg,
+                                &cur_vars,
+                                &cur_conts,
+                                &cur_loops,
+                                cur_fuel,
+                                rec_fuel,
+                            )?,
+                        );
+                    }
+                    let mut l_loops = closure.captured_loops;
+                    l_loops.insert(closure.name.clone(), cur_loops[loop_name].clone());
+                    cur_expr = closure.body;
+                    cur_vars = l_vars;
+                    cur_conts = closure.captured_conts;
+                    cur_loops = l_loops;
+                    cur_fuel -= 1;
+                }
+                Expr::StructNew {
+                    struct_name,
+                    fields,
+                } => {
+                    let sdef = self
+                        .module
+                        .structs
+                        .iter()
+                        .find(|s| s.name == *struct_name)
+                        .ok_or_else(|| {
+                            EvalError::TypeMismatch(format!("unknown struct '{struct_name}'"))
+                        })?;
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (fdef, fexpr) in sdef.fields.iter().zip(fields) {
+                        out.push((
+                            fdef.name.clone(),
+                            self.eval_expr(
+                                fexpr,
+                                &cur_vars,
+                                &cur_conts,
+                                &cur_loops,
+                                cur_fuel,
+                                rec_fuel,
+                            )?,
+                        ));
+                    }
+                    return Ok(Value::Struct {
+                        name: struct_name.clone(),
+                        fields: out,
+                    });
+                }
+                Expr::StructGet {
+                    struct_name,
+                    field_name,
+                    target,
+                } => {
+                    return match self.eval_expr(
+                        target,
+                        &cur_vars,
+                        &cur_conts,
+                        &cur_loops,
+                        cur_fuel,
+                        rec_fuel,
+                    )? {
+                        Value::Struct { name, fields } if name == *struct_name => fields
+                            .into_iter()
+                            .find_map(|(n, v)| (n == *field_name).then_some(v))
+                            .ok_or_else(|| {
+                                EvalError::TypeMismatch(format!(
+                                    "unknown field '{field_name}' on '{struct_name}'"
+                                ))
+                            }),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected struct '{struct_name}', got {other:?}"
+                        ))),
+                    };
+                }
+                Expr::Call { func, args } => {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for arg in args {
+                        vals.push(self.eval_expr(
+                            arg,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?);
+                    }
+                    return self.call_func(func, &vals, rec_fuel);
+                }
+                Expr::EffectCall { effect, args } => {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for arg in args {
+                        vals.push(self.eval_expr(
+                            arg,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?);
+                    }
+                    return (self.on_effect)(effect, &vals);
+                }
             }
         }
     }

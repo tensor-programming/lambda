@@ -1,10 +1,15 @@
-use lambda::{TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wat};
+use lambda::{
+    TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wat, merge_wit,
+    parse_wit,
+};
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
 const LOOPS_WAT: &str = include_str!("../examples/loops.wat");
+const PHASE3_TYPES_WAT: &str = include_str!("../examples/phase3_types.wat");
+const DOMAIN_WIT: &str = include_str!("../examples/domain.wit");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -302,4 +307,87 @@ fn propagates_effects_transitively() {
 
     let lean = emit_lean(&module);
     assert!(lean.contains("(compute_fee eff amt)"));
+}
+
+#[test]
+fn lifts_phase3_arrays_rec_structs_variants_and_keywords() {
+    let module = lift_wat(PHASE3_TYPES_WAT).expect("phase3_types.wat should lift cleanly");
+
+    let node = module
+        .structs
+        .iter()
+        .find(|s| s.name == "Node")
+        .expect("Node struct");
+    assert!(node.is_recursive, "Node must be marked recursive");
+
+    let shape = module
+        .variants
+        .iter()
+        .find(|v| v.name == "Shape")
+        .expect("Shape variant");
+    assert_eq!(shape.cases.len(), 2);
+
+    let func = |name: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"))
+    };
+
+    assert!(!func("make_arr_len").can_trap);
+    assert!(func("fixed_arr_get").can_trap);
+    assert!(func("sum_array").uses_fuel);
+    assert!(func("sum_array").can_trap);
+    assert!(func("list_sum").is_recursive);
+    assert!(func("list_sum").uses_fuel);
+    assert!(!func("is_circle").can_trap);
+    assert!(func("circle_radius").can_trap);
+    assert!(!func("shape_score").can_trap);
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("Inductive Node : Type :="));
+    assert!(rocq.contains("Inductive Shape : Type :="));
+    assert!(rocq.contains("wasm_array_new"));
+    assert!(rocq.contains("wasm_array_len"));
+    assert!(rocq.contains("wasm_array_get"));
+    assert!(emit_rocq_standalone(&module).contains("TrapOutOfBounds"));
+    assert!(rocq.contains("TrapCastFailure"));
+    assert!(rocq.contains("Definition keyword_collision (w_match : WasmI32) (w_end : WasmI32) (foo_bar : WasmI32) (foo_bar_1 : WasmI32)"));
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("(struct-rec Node"));
+    assert!(sexp.contains("(variant Shape"));
+    assert!(sexp.contains("(array.new_fixed i32"));
+    assert!(sexp.contains("(match-option"));
+    assert!(sexp.contains("(match-variant"));
+
+    let lean = emit_lean(&module);
+    assert!(lean.contains("inductive Node where"));
+    assert!(lean.contains("inductive Shape where"));
+}
+
+#[test]
+fn parses_and_merges_domain_wit() {
+    let wit_module = parse_wit(DOMAIN_WIT).expect("domain.wit should parse cleanly");
+    assert_eq!(wit_module.structs.len(), 1);
+    assert_eq!(wit_module.structs[0].name, "account_info");
+    assert_eq!(wit_module.variants.len(), 2);
+    assert_eq!(wit_module.effects.len(), 2);
+
+    let rocq = emit_rocq(&wit_module);
+    assert!(rocq.contains("Inductive account_status : Type :="));
+    assert!(rocq.contains("Inductive tx_error : Type :="));
+    assert!(rocq.contains("owner : string;"));
+    assert!(rocq.contains("(option account_info)"));
+    assert!(rocq.contains("(list WasmI32)"));
+    assert!(rocq.contains("(WitResult WasmI64 tx_error)"));
+
+    let sexp = emit_sexp(&wit_module);
+    assert!(sexp.contains("(variant account_status"));
+    assert!(sexp.contains("(effect ledger/apply_debit"));
+
+    let mut bank = lift_wat(BANK_WAT).expect("bank.wat should lift");
+    merge_wit(&mut bank, DOMAIN_WIT).expect("merge_wit should succeed");
+    assert!(bank.variants.iter().any(|v| v.name == "account_status"));
 }

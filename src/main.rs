@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use lambda::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wasm, lift_wat};
+use lambda::{emit_lean, emit_rocq, emit_rocq_standalone, emit_sexp, lift_wasm, lift_wat, merge_wit, parse_wit};
 
 enum Target {
     Sexp,
@@ -24,12 +24,13 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         return Err(
-            "usage: lambda <input.wat|input.wasm> [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
+            "usage: lambda <input.wat|input.wasm|input.wit> [--wit <file.wit>] [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
                 .to_string(),
         );
     }
 
     let mut input: Option<PathBuf> = None;
+    let mut wit_path: Option<PathBuf> = None;
     let mut target = Target::All;
     let mut out_dir: Option<PathBuf> = None;
     let mut standalone = false;
@@ -55,6 +56,13 @@ fn run() -> Result<(), String> {
                     }
                 };
             }
+            "--wit" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --wit".to_string())?;
+                wit_path = Some(PathBuf::from(value));
+            }
             "-o" | "--out-dir" => {
                 i += 1;
                 let value = args
@@ -71,11 +79,16 @@ fn run() -> Result<(), String> {
     }
 
     let input_path = input.ok_or_else(|| "missing input file path".to_string())?;
-    let module = match input_path.extension().and_then(|e| e.to_str()) {
+    let mut module = match input_path.extension().and_then(|e| e.to_str()) {
         Some("wasm") => {
             let bytes = fs::read(&input_path)
                 .map_err(|e| format!("failed to read '{}': {e}", input_path.display()))?;
             lift_wasm(&bytes).map_err(|e| e.to_string())?
+        }
+        Some("wit") => {
+            let src = fs::read_to_string(&input_path)
+                .map_err(|e| format!("failed to read '{}': {e}", input_path.display()))?;
+            parse_wit(&src).map_err(|e| e.to_string())?
         }
         _ => {
             let src = fs::read_to_string(&input_path)
@@ -83,6 +96,13 @@ fn run() -> Result<(), String> {
             lift_wat(&src).map_err(|e| e.to_string())?
         }
     };
+
+    if let Some(wp) = wit_path {
+        let wit_src = fs::read_to_string(&wp)
+            .map_err(|e| format!("failed to read '{}': {e}", wp.display()))?;
+        merge_wit(&mut module, &wit_src).map_err(|e| e.to_string())?;
+        lambda::validate_module(&module).map_err(|e| e.to_string())?;
+    }
 
     let stem = input_path
         .file_stem()
@@ -132,6 +152,5 @@ fn run() -> Result<(), String> {
 
 fn write_file(dir: &Path, stem: &str, ext: &str, contents: &str) -> Result<(), String> {
     let path = dir.join(format!("{stem}.{ext}"));
-    fs::write(&path, contents)
-        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
+    fs::write(&path, contents).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }

@@ -1,15 +1,16 @@
 //! Internal IR type-checker and self-validator.
 //!
 //! Runs automatically at the end of [`crate::lift_wasm`] so malformed IR—such as
-//! unbound variables, mismatched types, missing `can_trap`/`uses_effects` flags,
-//! or invalid struct/continuation references—is caught before any backend emits code.
+//! unbound variables, mismatched types, missing `can_trap`/`uses_effects`/`uses_fuel`
+//! flags, or invalid struct/variant/continuation references—is caught before any backend
+//! emits code.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::error::TranspileError;
-use crate::ir::{Expr, IntWidth, Module, StructDef, Ty, UnOp};
+use crate::ir::{Expr, IntWidth, Module, StructDef, Ty, UnOp, VariantDef};
 
-/// Validates structural invariants, static types, effect flags, and trap flags of `module`.
+/// Validates structural invariants, static types, effect flags, trap flags, and fuel flags of `module`.
 ///
 /// # Errors
 /// Returns [`TranspileError::InvalidIr`] if any invariant is violated.
@@ -24,10 +25,32 @@ pub fn validate_module(module: &Module) -> Result<(), TranspileError> {
         }
     }
 
-    // Verify all struct field types reference known structs.
+    let mut variants: HashMap<&str, &VariantDef> = HashMap::with_capacity(module.variants.len());
+    for v in &module.variants {
+        if structs.contains_key(v.name.as_str()) {
+            return Err(TranspileError::InvalidIr(format!(
+                "type name '{}' collides between struct and variant",
+                v.name
+            )));
+        }
+        if variants.insert(v.name.as_str(), v).is_some() {
+            return Err(TranspileError::InvalidIr(format!(
+                "duplicate variant definition '{}'",
+                v.name
+            )));
+        }
+    }
+
     for st in &module.structs {
         for field in &st.fields {
-            check_ty_exists(&field.ty, &structs)?;
+            check_ty_exists(&field.ty, &structs, &variants)?;
+        }
+    }
+    for v in &module.variants {
+        for case in &v.cases {
+            if let Some(pty) = &case.payload {
+                check_ty_exists(pty, &structs, &variants)?;
+            }
         }
     }
 
@@ -43,9 +66,9 @@ pub fn validate_module(module: &Module) -> Result<(), TranspileError> {
             )));
         }
         for (_, pty) in &eff.params {
-            check_ty_exists(pty, &structs)?;
+            check_ty_exists(pty, &structs, &variants)?;
         }
-        check_ty_exists(&eff.result, &structs)?;
+        check_ty_exists(&eff.result, &structs, &variants)?;
     }
 
     let mut funcs: HashMap<&str, FuncSigRef<'_>> = HashMap::with_capacity(module.functions.len());
@@ -69,9 +92,9 @@ pub fn validate_module(module: &Module) -> Result<(), TranspileError> {
             )));
         }
         for (_, pty) in &func.params {
-            check_ty_exists(pty, &structs)?;
+            check_ty_exists(pty, &structs, &variants)?;
         }
-        check_ty_exists(&func.result, &structs)?;
+        check_ty_exists(&func.result, &structs, &variants)?;
     }
 
     for (export_name, internal_name) in &module.exports {
@@ -108,6 +131,7 @@ pub fn validate_module(module: &Module) -> Result<(), TranspileError> {
             can_trap: func.can_trap,
             uses_fuel: func.uses_fuel,
             structs: &structs,
+            variants: &variants,
             effects: &effects,
             funcs: &funcs,
             vars,
@@ -131,13 +155,32 @@ pub fn validate_module(module: &Module) -> Result<(), TranspileError> {
     Ok(())
 }
 
-fn check_ty_exists(ty: &Ty, structs: &HashMap<&str, &StructDef>) -> Result<(), TranspileError> {
-    if let Ty::Struct(name) = ty
-        && !structs.contains_key(name.as_str())
-    {
-        return Err(TranspileError::InvalidIr(format!(
-            "unknown struct type '{name}'"
-        )));
+fn check_ty_exists(
+    ty: &Ty,
+    structs: &HashMap<&str, &StructDef>,
+    variants: &HashMap<&str, &VariantDef>,
+) -> Result<(), TranspileError> {
+    match ty {
+        Ty::Struct(name) => {
+            if !structs.contains_key(name.as_str()) {
+                return Err(TranspileError::InvalidIr(format!(
+                    "unknown struct type '{name}'"
+                )));
+            }
+        }
+        Ty::Variant(name) => {
+            if !variants.contains_key(name.as_str()) {
+                return Err(TranspileError::InvalidIr(format!(
+                    "unknown variant type '{name}'"
+                )));
+            }
+        }
+        Ty::Array(inner) | Ty::Option(inner) => check_ty_exists(inner, structs, variants)?,
+        Ty::Result { ok, err } => {
+            check_ty_exists(ok, structs, variants)?;
+            check_ty_exists(err, structs, variants)?;
+        }
+        Ty::I32 | Ty::I64 | Ty::Bool | Ty::Unit | Ty::String => {}
     }
     Ok(())
 }
@@ -158,6 +201,7 @@ struct CheckEnv<'a> {
     can_trap: bool,
     uses_fuel: bool,
     structs: &'a HashMap<&'a str, &'a StructDef>,
+    variants: &'a HashMap<&'a str, &'a VariantDef>,
     effects: &'a EffectsMap<'a>,
     funcs: &'a HashMap<&'a str, FuncSigRef<'a>>,
     vars: HashMap<String, Ty>,
@@ -165,8 +209,7 @@ struct CheckEnv<'a> {
     loops: HashMap<String, (Vec<Ty>, Ty)>,
 }
 
-// Keep validate_module's local FuncMeta unified with FuncSigRef via a clean helper.
-impl<'a> CheckEnv<'a> {
+impl CheckEnv<'_> {
     fn err(&self, msg: impl std::fmt::Display) -> TranspileError {
         TranspileError::InvalidIr(format!("in function '{}': {msg}", self.func_name))
     }
@@ -178,6 +221,21 @@ impl<'a> CheckEnv<'a> {
                 IntWidth::I64 => Ty::I64,
             }),
             Expr::Unit => Ok(Ty::Unit),
+            Expr::None { elem_ty } => {
+                check_ty_exists(elem_ty, self.structs, self.variants)?;
+                Ok(Ty::Option(Box::new(elem_ty.clone())))
+            }
+            Expr::Some(inner) => {
+                let ity = self.check_pure(inner)?;
+                Ok(Ty::Option(Box::new(ity)))
+            }
+            Expr::IsNull(target) => {
+                let tty = self.check_pure(target)?;
+                if !matches!(tty, Ty::Option(_)) {
+                    return Err(self.err(format!("is_null expects Option, got {tty:?}")));
+                }
+                Ok(Ty::I32)
+            }
             Expr::Var(name) => self
                 .vars
                 .get(name)
@@ -189,7 +247,7 @@ impl<'a> CheckEnv<'a> {
                 value,
                 body,
             } => {
-                check_ty_exists(ty, self.structs)?;
+                check_ty_exists(ty, self.structs, self.variants)?;
                 let vty = self.check_pure(value)?;
                 if vty != *ty {
                     return Err(self.err(format!(
@@ -215,13 +273,93 @@ impl<'a> CheckEnv<'a> {
                 self.check_binop_args(*op, *width, lhs, rhs)
             }
             Expr::UnOp { op, operand } => self.check_unop(*op, operand),
+            Expr::ArrayNew { elem_ty, init, len } => {
+                check_ty_exists(elem_ty, self.structs, self.variants)?;
+                let ity = self.check_pure(init)?;
+                let lty = self.check_pure(len)?;
+                if ity != *elem_ty || lty != Ty::I32 {
+                    return Err(self.err(format!(
+                        "array.new received ({ity:?}, {lty:?}), expected ({elem_ty:?}, I32)"
+                    )));
+                }
+                Ok(Ty::Array(Box::new(elem_ty.clone())))
+            }
+            Expr::ArrayNewFixed { elem_ty, elements } => {
+                check_ty_exists(elem_ty, self.structs, self.variants)?;
+                for (i, el) in elements.iter().enumerate() {
+                    let ety = self.check_pure(el)?;
+                    if ety != *elem_ty {
+                        return Err(self.err(format!(
+                            "array.new_fixed element {i} has type {ety:?}, expected {elem_ty:?}"
+                        )));
+                    }
+                }
+                Ok(Ty::Array(Box::new(elem_ty.clone())))
+            }
+            Expr::ArrayLen { array } => {
+                let aty = self.check_pure(array)?;
+                if !matches!(aty, Ty::Array(_)) {
+                    return Err(self.err(format!("array.len expects Array, got {aty:?}")));
+                }
+                Ok(Ty::I32)
+            }
+            Expr::VariantNew {
+                variant_name,
+                case_name,
+                payload,
+            } => {
+                let vdef = self
+                    .variants
+                    .get(variant_name.as_str())
+                    .ok_or_else(|| self.err(format!("unknown variant '{variant_name}'")))?;
+                let case = vdef
+                    .cases
+                    .iter()
+                    .find(|c| c.name == *case_name)
+                    .ok_or_else(|| {
+                        self.err(format!(
+                            "unknown case '{case_name}' on variant '{variant_name}'"
+                        ))
+                    })?;
+                match (&case.payload, payload) {
+                    (Some(expected), Some(p)) => {
+                        let pty = self.check_pure(p)?;
+                        if pty != *expected {
+                            return Err(self.err(format!(
+                                "variant {variant_name}.{case_name} payload has type {pty:?}, expected {expected:?}"
+                            )));
+                        }
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(self.err(format!(
+                            "variant {variant_name}.{case_name} payload arity mismatch"
+                        )));
+                    }
+                }
+                Ok(Ty::Variant(variant_name.clone()))
+            }
+            Expr::VariantTest {
+                variant_name,
+                case_name,
+                target,
+            } => {
+                self.check_variant_case_exists(variant_name, case_name)?;
+                let tty = self.check_pure(target)?;
+                if tty != Ty::Variant(variant_name.clone()) {
+                    return Err(self.err(format!(
+                        "variant test expects Variant({variant_name}), got {tty:?}"
+                    )));
+                }
+                Ok(Ty::I32)
+            }
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
                 result_ty,
             } => {
-                check_ty_exists(result_ty, self.structs)?;
+                check_ty_exists(result_ty, self.structs, self.variants)?;
                 let cty = self.check_pure(cond)?;
                 if cty != Ty::I32 {
                     return Err(self.err(format!("if condition has type {cty:?}, expected I32")));
@@ -235,13 +373,68 @@ impl<'a> CheckEnv<'a> {
                 }
                 Ok(result_ty.clone())
             }
+            Expr::MatchOption {
+                scrutinee,
+                none_branch,
+                some_var,
+                some_ty,
+                some_branch,
+                result_ty,
+            } => {
+                check_ty_exists(result_ty, self.structs, self.variants)?;
+                let sty = self.check_pure(scrutinee)?;
+                if sty != Ty::Option(Box::new(some_ty.clone())) {
+                    return Err(self.err(format!(
+                        "match_option scrutinee has type {sty:?}, expected Option({some_ty:?})"
+                    )));
+                }
+                let nty = self.check_pure(none_branch)?;
+                let prev = self.vars.insert(some_var.clone(), some_ty.clone());
+                let bty = self.check_pure(some_branch)?;
+                restore_map(&mut self.vars, some_var, prev);
+                if nty != *result_ty || bty != *result_ty {
+                    return Err(self.err(format!(
+                        "match_option branches have types ({nty:?}, {bty:?}), expected {result_ty:?}"
+                    )));
+                }
+                Ok(result_ty.clone())
+            }
+            Expr::MatchVariantCase {
+                variant_name,
+                case_name,
+                scrutinee,
+                bind_var,
+                bind_ty,
+                matched_branch,
+                fallback_branch,
+                result_ty,
+            } => {
+                check_ty_exists(result_ty, self.structs, self.variants)?;
+                self.check_variant_case_payload(variant_name, case_name, bind_ty)?;
+                let sty = self.check_pure(scrutinee)?;
+                if sty != Ty::Variant(variant_name.clone()) {
+                    return Err(self.err(format!(
+                        "match_variant scrutinee has type {sty:?}, expected Variant({variant_name})"
+                    )));
+                }
+                let prev = self.vars.insert(bind_var.clone(), bind_ty.clone());
+                let mty = self.check_pure(matched_branch)?;
+                restore_map(&mut self.vars, bind_var, prev);
+                let fty = self.check_pure(fallback_branch)?;
+                if mty != *result_ty || fty != *result_ty {
+                    return Err(self.err(format!(
+                        "match_variant branches have types ({mty:?}, {fty:?}), expected {result_ty:?}"
+                    )));
+                }
+                Ok(result_ty.clone())
+            }
             Expr::Switch {
                 scrutinee,
                 cases,
                 default,
                 result_ty,
             } => {
-                check_ty_exists(result_ty, self.structs)?;
+                check_ty_exists(result_ty, self.structs, self.variants)?;
                 let sty = self.check_pure(scrutinee)?;
                 if sty != Ty::I32 {
                     return Err(self.err(format!(
@@ -271,11 +464,11 @@ impl<'a> CheckEnv<'a> {
                 fun_body,
                 body,
             } => {
-                check_ty_exists(ret_ty, self.structs)?;
+                check_ty_exists(ret_ty, self.structs, self.variants)?;
                 let mut param_tys = Vec::with_capacity(params.len());
                 let mut prev_vars = Vec::with_capacity(params.len());
                 for (pname, pty) in params {
-                    check_ty_exists(pty, self.structs)?;
+                    check_ty_exists(pty, self.structs, self.variants)?;
                     param_tys.push(pty.clone());
                     prev_vars.push((pname.clone(), self.vars.insert(pname.clone(), pty.clone())));
                 }
@@ -342,6 +535,11 @@ impl<'a> CheckEnv<'a> {
             Expr::Trap { .. } => Err(self.err("trap appears in non-trapping position")),
             Expr::Ok(_) => Err(self.err("ok wrapper appears in non-trapping position")),
             Expr::TryLet { .. } => Err(self.err("try-let appears in non-trapping position")),
+            Expr::ArrayGet { .. }
+            | Expr::UnwrapNonNull { .. }
+            | Expr::VariantCast { .. } => {
+                Err(self.err("trapping gc op appears in non-trapping position"))
+            }
             Expr::LetFix { .. } | Expr::CallLoop { .. } => {
                 Err(self.err("loop construct appears in non-trapping position"))
             }
@@ -352,17 +550,57 @@ impl<'a> CheckEnv<'a> {
         debug_assert!(self.can_trap);
         match expr {
             Expr::Trap { ty, .. } => {
-                check_ty_exists(ty, self.structs)?;
+                check_ty_exists(ty, self.structs, self.variants)?;
                 Ok(ty.clone())
             }
             Expr::Ok(inner) => self.check_pure(inner),
+            Expr::ArrayGet {
+                elem_ty,
+                array,
+                index,
+            } => {
+                check_ty_exists(elem_ty, self.structs, self.variants)?;
+                let aty = self.check_pure(array)?;
+                let ity = self.check_pure(index)?;
+                if aty != Ty::Array(Box::new(elem_ty.clone())) || ity != Ty::I32 {
+                    return Err(self.err(format!(
+                        "array.get received ({aty:?}, {ity:?}), expected (Array({elem_ty:?}), I32)"
+                    )));
+                }
+                Ok(elem_ty.clone())
+            }
+            Expr::UnwrapNonNull { elem_ty, target } => {
+                check_ty_exists(elem_ty, self.structs, self.variants)?;
+                let tty = self.check_pure(target)?;
+                if tty != Ty::Option(Box::new(elem_ty.clone())) {
+                    return Err(self.err(format!(
+                        "ref.as_non_null received {tty:?}, expected Option({elem_ty:?})"
+                    )));
+                }
+                Ok(elem_ty.clone())
+            }
+            Expr::VariantCast {
+                variant_name,
+                case_name,
+                target,
+                result_ty,
+            } => {
+                self.check_variant_case_payload(variant_name, case_name, result_ty)?;
+                let tty = self.check_pure(target)?;
+                if tty != Ty::Variant(variant_name.clone()) {
+                    return Err(self.err(format!(
+                        "variant cast received {tty:?}, expected Variant({variant_name})"
+                    )));
+                }
+                Ok(result_ty.clone())
+            }
             Expr::TryLet {
                 name,
                 ty,
                 value,
                 body,
             } => {
-                check_ty_exists(ty, self.structs)?;
+                check_ty_exists(ty, self.structs, self.variants)?;
                 let vty = self.check_monadic(value)?;
                 if vty != *ty {
                     return Err(self.err(format!(
@@ -380,7 +618,7 @@ impl<'a> CheckEnv<'a> {
                 value,
                 body,
             } => {
-                check_ty_exists(ty, self.structs)?;
+                check_ty_exists(ty, self.structs, self.variants)?;
                 let vty = self.check_pure(value)?;
                 if vty != *ty {
                     return Err(self.err(format!(
@@ -436,7 +674,7 @@ impl<'a> CheckEnv<'a> {
                 else_branch,
                 result_ty,
             } => {
-                check_ty_exists(result_ty, self.structs)?;
+                check_ty_exists(result_ty, self.structs, self.variants)?;
                 let cty = self.check_pure(cond)?;
                 if cty != Ty::I32 {
                     return Err(self.err(format!("if condition has type {cty:?}, expected I32")));
@@ -450,13 +688,68 @@ impl<'a> CheckEnv<'a> {
                 }
                 Ok(result_ty.clone())
             }
+            Expr::MatchOption {
+                scrutinee,
+                none_branch,
+                some_var,
+                some_ty,
+                some_branch,
+                result_ty,
+            } => {
+                check_ty_exists(result_ty, self.structs, self.variants)?;
+                let sty = self.check_pure(scrutinee)?;
+                if sty != Ty::Option(Box::new(some_ty.clone())) {
+                    return Err(self.err(format!(
+                        "monadic match_option scrutinee has type {sty:?}, expected Option({some_ty:?})"
+                    )));
+                }
+                let nty = self.check_monadic(none_branch)?;
+                let prev = self.vars.insert(some_var.clone(), some_ty.clone());
+                let bty = self.check_monadic(some_branch)?;
+                restore_map(&mut self.vars, some_var, prev);
+                if nty != *result_ty || bty != *result_ty {
+                    return Err(self.err(format!(
+                        "monadic match_option branches have types ({nty:?}, {bty:?}), expected {result_ty:?}"
+                    )));
+                }
+                Ok(result_ty.clone())
+            }
+            Expr::MatchVariantCase {
+                variant_name,
+                case_name,
+                scrutinee,
+                bind_var,
+                bind_ty,
+                matched_branch,
+                fallback_branch,
+                result_ty,
+            } => {
+                check_ty_exists(result_ty, self.structs, self.variants)?;
+                self.check_variant_case_payload(variant_name, case_name, bind_ty)?;
+                let sty = self.check_pure(scrutinee)?;
+                if sty != Ty::Variant(variant_name.clone()) {
+                    return Err(self.err(format!(
+                        "monadic match_variant scrutinee has type {sty:?}, expected Variant({variant_name})"
+                    )));
+                }
+                let prev = self.vars.insert(bind_var.clone(), bind_ty.clone());
+                let mty = self.check_monadic(matched_branch)?;
+                restore_map(&mut self.vars, bind_var, prev);
+                let fty = self.check_monadic(fallback_branch)?;
+                if mty != *result_ty || fty != *result_ty {
+                    return Err(self.err(format!(
+                        "monadic match_variant branches have types ({mty:?}, {fty:?}), expected {result_ty:?}"
+                    )));
+                }
+                Ok(result_ty.clone())
+            }
             Expr::Switch {
                 scrutinee,
                 cases,
                 default,
                 result_ty,
             } => {
-                check_ty_exists(result_ty, self.structs)?;
+                check_ty_exists(result_ty, self.structs, self.variants)?;
                 let sty = self.check_pure(scrutinee)?;
                 if sty != Ty::I32 {
                     return Err(self.err(format!(
@@ -486,11 +779,11 @@ impl<'a> CheckEnv<'a> {
                 fun_body,
                 body,
             } => {
-                check_ty_exists(ret_ty, self.structs)?;
+                check_ty_exists(ret_ty, self.structs, self.variants)?;
                 let mut param_tys = Vec::with_capacity(params.len());
                 let mut prev_vars = Vec::with_capacity(params.len());
                 for (pname, pty) in params {
-                    check_ty_exists(pty, self.structs)?;
+                    check_ty_exists(pty, self.structs, self.variants)?;
                     param_tys.push(pty.clone());
                     prev_vars.push((pname.clone(), self.vars.insert(pname.clone(), pty.clone())));
                 }
@@ -521,10 +814,10 @@ impl<'a> CheckEnv<'a> {
                         "loop '{name}' appears in function without uses_fuel = true"
                     )));
                 }
-                check_ty_exists(ret_ty, self.structs)?;
+                check_ty_exists(ret_ty, self.structs, self.variants)?;
                 let mut param_tys = Vec::with_capacity(params.len());
                 for (_, pty) in params {
-                    check_ty_exists(pty, self.structs)?;
+                    check_ty_exists(pty, self.structs, self.variants)?;
                     param_tys.push(pty.clone());
                 }
                 let prev_loop = self
@@ -550,6 +843,50 @@ impl<'a> CheckEnv<'a> {
             }
             other => Err(self.err(format!(
                 "pure expression {other:?} appears in monadic position without Ok"
+            ))),
+        }
+    }
+
+    fn check_variant_case_exists(
+        &self,
+        variant_name: &str,
+        case_name: &str,
+    ) -> Result<(), TranspileError> {
+        let vdef = self
+            .variants
+            .get(variant_name)
+            .ok_or_else(|| self.err(format!("unknown variant '{variant_name}'")))?;
+        if !vdef.cases.iter().any(|c| c.name == case_name) {
+            return Err(self.err(format!(
+                "unknown case '{case_name}' on variant '{variant_name}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_variant_case_payload(
+        &self,
+        variant_name: &str,
+        case_name: &str,
+        expected: &Ty,
+    ) -> Result<(), TranspileError> {
+        let vdef = self
+            .variants
+            .get(variant_name)
+            .ok_or_else(|| self.err(format!("unknown variant '{variant_name}'")))?;
+        let case = vdef
+            .cases
+            .iter()
+            .find(|c| c.name == case_name)
+            .ok_or_else(|| {
+                self.err(format!(
+                    "unknown case '{case_name}' on variant '{variant_name}'"
+                ))
+            })?;
+        match &case.payload {
+            Some(pty) if pty == expected => Ok(()),
+            other => Err(self.err(format!(
+                "variant {variant_name}.{case_name} payload is {other:?}, expected Some({expected:?})"
             ))),
         }
     }
@@ -748,7 +1085,9 @@ mod tests {
                     name: "x".to_string(),
                     ty: Ty::I32,
                 }],
+                is_recursive: false,
             }],
+            variants: vec![],
             effects: vec![EffectDecl {
                 module: "env".to_string(),
                 name: "ping".to_string(),

@@ -11,9 +11,22 @@ pub fn emit_sexp(module: &Module) -> String {
     let _ = writeln!(out, "(module");
 
     for st in &module.structs {
-        let _ = write!(out, "  (struct {}", st.name);
+        let tag = if st.is_recursive { "struct-rec" } else { "struct" };
+        let _ = write!(out, "  ({tag} {}", st.name);
         for field in &st.fields {
             let _ = write!(out, " ({} {})", field.name, ty_sexp(&field.ty));
+        }
+        let _ = writeln!(out, ")");
+    }
+
+    for var in &module.variants {
+        let _ = write!(out, "  (variant {}", var.name);
+        for case in &var.cases {
+            if let Some(payload) = &case.payload {
+                let _ = write!(out, " ({} {})", case.name, ty_sexp(payload));
+            } else {
+                let _ = write!(out, " ({})", case.name);
+            }
         }
         let _ = writeln!(out, ")");
     }
@@ -67,7 +80,12 @@ fn ty_sexp(ty: &Ty) -> String {
         Ty::I64 => "i64".to_string(),
         Ty::Bool => "bool".to_string(),
         Ty::Unit => "unit".to_string(),
+        Ty::String => "string".to_string(),
+        Ty::Array(elem) => format!("(array {})", ty_sexp(elem)),
+        Ty::Option(inner) => format!("(option {})", ty_sexp(inner)),
+        Ty::Result { ok, err } => format!("(result {} {})", ty_sexp(ok), ty_sexp(err)),
         Ty::Struct(name) => format!("(ref {name})"),
+        Ty::Variant(name) => format!("(variant-ref {name})"),
     }
 }
 
@@ -196,6 +214,136 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
             write_expr(out, target, 0);
             out.push(')');
         }
+        Expr::ArrayNew { elem_ty, init, len } => {
+            let _ = write!(out, "(array.new {} ", ty_sexp(elem_ty));
+            write_expr(out, init, 0);
+            out.push(' ');
+            write_expr(out, len, 0);
+            out.push(')');
+        }
+        Expr::ArrayNewFixed { elem_ty, elements } => {
+            let _ = write!(out, "(array.new_fixed {}", ty_sexp(elem_ty));
+            for elem in elements {
+                out.push(' ');
+                write_expr(out, elem, 0);
+            }
+            out.push(')');
+        }
+        Expr::ArrayGet {
+            elem_ty,
+            array,
+            index,
+        } => {
+            let _ = write!(out, "(array.get {} ", ty_sexp(elem_ty));
+            write_expr(out, array, 0);
+            out.push(' ');
+            write_expr(out, index, 0);
+            out.push(')');
+        }
+        Expr::ArrayLen { array } => {
+            out.push_str("(array.len ");
+            write_expr(out, array, 0);
+            out.push(')');
+        }
+        Expr::None { elem_ty } => {
+            let _ = write!(out, "(none {})", ty_sexp(elem_ty));
+        }
+        Expr::Some(inner) => {
+            out.push_str("(some ");
+            write_expr(out, inner, 0);
+            out.push(')');
+        }
+        Expr::IsNull(target) => {
+            out.push_str("(is-null ");
+            write_expr(out, target, 0);
+            out.push(')');
+        }
+        Expr::UnwrapNonNull { elem_ty, target } => {
+            let _ = write!(out, "(unwrap-non-null {} ", ty_sexp(elem_ty));
+            write_expr(out, target, 0);
+            out.push(')');
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_var,
+            some_ty,
+            some_branch,
+            result_ty,
+        } => {
+            let _ = write!(out, "(match-option (result {}) ", ty_sexp(result_ty));
+            write_expr(out, scrutinee, 0);
+            out.push('\n');
+            indent(out, spaces + 2);
+            out.push_str("(none ");
+            write_expr(out, none_branch, 0);
+            out.push_str(")\n");
+            indent(out, spaces + 2);
+            let _ = write!(out, "(some ({some_var} {}) ", ty_sexp(some_ty));
+            write_expr(out, some_branch, 0);
+            out.push_str("))");
+        }
+        Expr::VariantNew {
+            variant_name,
+            case_name,
+            payload,
+        } => {
+            let _ = write!(out, "(variant.new {variant_name}.{case_name}");
+            if let Some(p) = payload {
+                out.push(' ');
+                write_expr(out, p, 0);
+            }
+            out.push(')');
+        }
+        Expr::VariantTest {
+            variant_name,
+            case_name,
+            target,
+        } => {
+            let _ = write!(out, "(variant.test {variant_name}.{case_name} ");
+            write_expr(out, target, 0);
+            out.push(')');
+        }
+        Expr::VariantCast {
+            variant_name,
+            case_name,
+            target,
+            result_ty,
+        } => {
+            let _ = write!(
+                out,
+                "(variant.cast {variant_name}.{case_name} {} ",
+                ty_sexp(result_ty)
+            );
+            write_expr(out, target, 0);
+            out.push(')');
+        }
+        Expr::MatchVariantCase {
+            variant_name,
+            case_name,
+            scrutinee,
+            bind_var,
+            bind_ty,
+            matched_branch,
+            fallback_branch,
+            result_ty,
+        } => {
+            let _ = write!(
+                out,
+                "(match-variant (result {}) {variant_name}.{case_name} ",
+                ty_sexp(result_ty)
+            );
+            write_expr(out, scrutinee, 0);
+            out.push('\n');
+            indent(out, spaces + 2);
+            let _ = write!(out, "({case_name} ({bind_var} {}) ", ty_sexp(bind_ty));
+            write_expr(out, matched_branch, 0);
+            out.push_str(")\n");
+            indent(out, spaces + 2);
+            out.push_str("(default ");
+            write_expr(out, fallback_branch, 0);
+            out.push_str("))");
+        }
         Expr::Call { func, args } => {
             let _ = write!(out, "(call {func}");
             for arg in args {
@@ -215,6 +363,9 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
         Expr::Trap { kind, .. } => match kind {
             TrapKind::Unreachable => out.push_str("(trap unreachable)"),
             TrapKind::OutOfFuel => out.push_str("(trap out_of_fuel)"),
+            TrapKind::OutOfBounds => out.push_str("(trap out_of_bounds)"),
+            TrapKind::NullRef => out.push_str("(trap null_ref)"),
+            TrapKind::CastFailure => out.push_str("(trap cast_failure)"),
         },
         Expr::Ok(inner) => {
             out.push_str("(ok ");
@@ -337,6 +488,7 @@ mod tests {
         };
         let m = Module {
             structs: vec![],
+            variants: vec![],
             effects: vec![],
             functions: vec![
                 mk("f_pure", false, false),

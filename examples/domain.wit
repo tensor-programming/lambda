@@ -1,0 +1,29 @@
+// High-level WebAssembly Component Model (WIT) domain interface example.
+package example:bank-domain@1.0.0;
+
+interface ledger {
+  enum account-status {
+    active,
+    frozen,
+    closed,
+  }
+
+  record account-info {
+    id: u64,
+    owner: string,
+    balance: s64,
+    status: account-status,
+  }
+
+  variant tx-error {
+    insufficient-funds(s64),
+    account-frozen,
+    invalid-amount,
+  }
+
+  type tx-result = result<u64, tx-error>;
+  type tag-list = list<u32>;
+
+  find-account: func(id: u64) -> option<account-info>;
+  apply-debit: func(id: u64, amount: s64, tags: tag-list) -> tx-result;
+}

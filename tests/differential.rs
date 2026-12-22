@@ -18,6 +18,7 @@ const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
 const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
 const LOOPS_WAT: &str = include_str!("../examples/loops.wat");
+const PHASE3_TYPES_WAT: &str = include_str!("../examples/phase3_types.wat");
 
 static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -97,6 +98,15 @@ fn coq_expect_res_i32(call: &str, expected: Outcome) -> String {
         }
         Outcome::Trap(EvalTrap::OutOfFuel) => {
             format!("match {call} with Err TrapOutOfFuel => true | _ => false end")
+        }
+        Outcome::Trap(EvalTrap::OutOfBounds) => {
+            format!("match {call} with Err TrapOutOfBounds => true | _ => false end")
+        }
+        Outcome::Trap(EvalTrap::NullRef) => {
+            format!("match {call} with Err TrapNullRef => true | _ => false end")
+        }
+        Outcome::Trap(EvalTrap::CastFailure) => {
+            format!("match {call} with Err TrapCastFailure => true | _ => false end")
         }
         Outcome::I64(_) => panic!("unexpected i64 for res i32"),
     }
@@ -201,6 +211,9 @@ const out = calls.map(c => {{
     const msg = String(e && e.message || e).toLowerCase();
     if (msg.includes('divide by zero') || msg.includes('remainder by zero')) return {{ trap: 'div_by_zero' }};
     if (msg.includes('unrepresentable') || msg.includes('overflow')) return {{ trap: 'int_overflow' }};
+    if (msg.includes('out of bounds')) return {{ trap: 'out_of_bounds' }};
+    if (msg.includes('null')) return {{ trap: 'null_ref' }};
+    if (msg.includes('illegal cast') || msg.includes('cast failure')) return {{ trap: 'cast_failure' }};
     if (msg.includes('unreachable')) return {{ trap: 'unreachable' }};
     throw e;
   }}
@@ -256,6 +269,12 @@ fn parse_node_outcomes(json: &str) -> Vec<Outcome> {
             results.push(Outcome::Trap(EvalTrap::DivByZero));
         } else if obj.contains(r#""trap":"int_overflow""#) {
             results.push(Outcome::Trap(EvalTrap::IntOverflow));
+        } else if obj.contains(r#""trap":"out_of_bounds""#) {
+            results.push(Outcome::Trap(EvalTrap::OutOfBounds));
+        } else if obj.contains(r#""trap":"null_ref""#) {
+            results.push(Outcome::Trap(EvalTrap::NullRef));
+        } else if obj.contains(r#""trap":"cast_failure""#) {
+            results.push(Outcome::Trap(EvalTrap::CastFailure));
         } else if obj.contains(r#""trap":"unreachable""#) {
             results.push(Outcome::Trap(EvalTrap::Unreachable));
         } else if obj.contains(r#""ok":"i32""#) {
@@ -700,4 +719,77 @@ fn differential_loops_and_recursion_v8_ir_and_rocq() {
     ));
 
     run_coq_checks(&dir, "loops", &emit_rocq(&module), &coq_checks);
+}
+
+#[test]
+fn differential_phase3_types_v8_ir_and_rocq() {
+    use lambda::eval::eval_pure_with_fuel;
+
+    let dir = TempDir::new("diff_phase3");
+    let module = lift_wat(PHASE3_TYPES_WAT).unwrap();
+    let fuel: usize = 30;
+
+    let calls: Vec<(&str, Vec<Value>)> = vec![
+        ("make_arr_len", vec![Value::I32(42), Value::I32(0)]),
+        ("make_arr_len", vec![Value::I32(42), Value::I32(5)]),
+        (
+            "fixed_arr_get",
+            vec![Value::I32(10), Value::I32(20), Value::I32(30), Value::I32(0)],
+        ),
+        (
+            "fixed_arr_get",
+            vec![Value::I32(10), Value::I32(20), Value::I32(30), Value::I32(2)],
+        ),
+        (
+            "fixed_arr_get",
+            vec![Value::I32(10), Value::I32(20), Value::I32(30), Value::I32(3)],
+        ),
+        (
+            "fixed_arr_get",
+            vec![Value::I32(10), Value::I32(20), Value::I32(30), Value::I32(-1)],
+        ),
+        ("sum_array", vec![Value::I32(7), Value::I32(0)]),
+        ("sum_array", vec![Value::I32(7), Value::I32(4)]),
+        ("sum_array", vec![Value::I32(-3), Value::I32(5)]),
+        ("make_two_list_sum", vec![Value::I32(11), Value::I32(31)]),
+        ("make_two_list_sum", vec![Value::I32(i32::MAX), Value::I32(1)]),
+        ("test_circle_score", vec![Value::I32(9)]),
+        ("test_rect_score", vec![Value::I32(6), Value::I32(7)]),
+        ("test_cast_rect_as_circle", vec![Value::I32(3), Value::I32(4)]),
+        ("test_is_circle_on_circle", vec![Value::I32(5)]),
+        ("test_is_circle_on_rect", vec![Value::I32(3), Value::I32(4)]),
+        (
+            "keyword_collision",
+            vec![Value::I32(1), Value::I32(2), Value::I32(4), Value::I32(8)],
+        ),
+    ];
+
+    let v8_out = run_node_batch(&dir, PHASE3_TYPES_WAT, &calls, false);
+    let mut coq_checks = Vec::new();
+
+    for ((func, args), v8) in calls.iter().zip(&v8_out) {
+        let ir = Outcome::from(eval_pure_with_fuel(&module, func, args, fuel));
+        assert_eq!(&ir, v8, "mismatch on {func}({args:?})");
+
+        let meta = module.functions.iter().find(|f| f.name == *func).unwrap();
+        let arg_str: Vec<String> = args
+            .iter()
+            .map(|a| match a {
+                Value::I32(n) => format!("(i32_of_Z {})", format_z(i64::from(*n))),
+                _ => unreachable!(),
+            })
+            .collect();
+        let call = if meta.uses_fuel {
+            format!("{func} {fuel}%nat {}", arg_str.join(" "))
+        } else {
+            format!("{func} {}", arg_str.join(" "))
+        };
+        coq_checks.push(if meta.can_trap {
+            coq_expect_res_i32(&call, ir)
+        } else {
+            coq_expect_pure_i32(&call, ir)
+        });
+    }
+
+    run_coq_checks(&dir, "phase3_types", &emit_rocq(&module), &coq_checks);
 }

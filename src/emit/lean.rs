@@ -49,10 +49,34 @@ pub fn emit_lean(module: &Module) -> String {
 
     for st in &module.structs {
         let sname = sanitize_ident(&st.name);
-        let _ = writeln!(out, "structure {sname} where");
-        for field in &st.fields {
-            let fname = sanitize_ident(&field.name);
-            let _ = writeln!(out, "  {fname} : {}", ty_lean(&field.ty));
+        if st.is_recursive {
+            let _ = writeln!(out, "inductive {sname} where");
+            let _ = write!(out, "  | mk");
+            for field in &st.fields {
+                let fname = sanitize_ident(&field.name);
+                let _ = write!(out, " ({fname} : {})", ty_lean(&field.ty));
+            }
+            let _ = writeln!(out);
+        } else {
+            let _ = writeln!(out, "structure {sname} where");
+            for field in &st.fields {
+                let fname = sanitize_ident(&field.name);
+                let _ = writeln!(out, "  {fname} : {}", ty_lean(&field.ty));
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    for var in &module.variants {
+        let vname = sanitize_ident(&var.name);
+        let _ = writeln!(out, "inductive {vname} where");
+        for case in &var.cases {
+            let cname = sanitize_ident(&case.name);
+            if let Some(payload) = &case.payload {
+                let _ = writeln!(out, "  | {cname} : {} -> {vname}", ty_lean(payload));
+            } else {
+                let _ = writeln!(out, "  | {cname} : {vname}");
+            }
         }
         let _ = writeln!(out);
     }
@@ -94,7 +118,11 @@ fn ty_lean(ty: &Ty) -> String {
         Ty::I64 => "WasmI64".to_string(),
         Ty::Bool => "Bool".to_string(),
         Ty::Unit => "Unit".to_string(),
-        Ty::Struct(name) => sanitize_ident(name),
+        Ty::String => "String".to_string(),
+        Ty::Array(elem) => format!("(List {})", ty_lean(elem)),
+        Ty::Option(inner) => format!("(Option {})", ty_lean(inner)),
+        Ty::Result { ok, err } => format!("(Except {} {})", ty_lean(err), ty_lean(ok)),
+        Ty::Struct(name) | Ty::Variant(name) => sanitize_ident(name),
     }
 }
 
@@ -197,6 +225,147 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             write_expr(out, target, effectful, 0);
             let _ = write!(out, ").{}", sanitize_ident(field_name));
         }
+        Expr::ArrayNew { init, len, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasmArrayNew ");
+            write_arg(out, init, effectful);
+            out.push(' ');
+            write_arg(out, len, effectful);
+            out.push(')');
+        }
+        Expr::ArrayNewFixed { elements, .. } => {
+            indent(out, spaces);
+            out.push('[');
+            for (i, elem) in elements.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(out, elem, effectful, 0);
+            }
+            out.push(']');
+        }
+        Expr::ArrayGet { array, index, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasmArrayGet ");
+            write_arg(out, array, effectful);
+            out.push(' ');
+            write_arg(out, index, effectful);
+            out.push(')');
+        }
+        Expr::ArrayLen { array } => {
+            indent(out, spaces);
+            out.push_str("(wasmArrayLen ");
+            write_arg(out, array, effectful);
+            out.push(')');
+        }
+        Expr::None { elem_ty } => {
+            indent(out, spaces);
+            let _ = write!(out, "(@Option.none {})", ty_lean(elem_ty));
+        }
+        Expr::Some(inner) => {
+            indent(out, spaces);
+            out.push_str("(Option.some ");
+            write_arg(out, inner, effectful);
+            out.push(')');
+        }
+        Expr::IsNull(target) => {
+            indent(out, spaces);
+            out.push_str("(wasmIsNull ");
+            write_arg(out, target, effectful);
+            out.push(')');
+        }
+        Expr::UnwrapNonNull { target, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasmUnwrapNonNull ");
+            write_arg(out, target, effectful);
+            out.push(')');
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_var,
+            some_branch,
+            ..
+        } => {
+            indent(out, spaces);
+            out.push_str("match (");
+            write_expr(out, scrutinee, effectful, 0);
+            let _ = writeln!(out, ") with");
+            indent(out, spaces);
+            out.push_str("| Option.none => ");
+            write_expr(out, none_branch, effectful, 0);
+            let _ = writeln!(out);
+            indent(out, spaces);
+            let _ = write!(out, "| Option.some {} => ", sanitize_ident(some_var));
+            write_expr(out, some_branch, effectful, 0);
+        }
+        Expr::VariantNew {
+            variant_name,
+            case_name,
+            payload,
+        } => {
+            indent(out, spaces);
+            let vname = sanitize_ident(variant_name);
+            let cname = sanitize_ident(case_name);
+            if let Some(p) = payload {
+                let _ = write!(out, "({vname}.{cname} ");
+                write_arg(out, p, effectful);
+                out.push(')');
+            } else {
+                let _ = write!(out, "{vname}.{cname}");
+            }
+        }
+        Expr::VariantTest {
+            variant_name,
+            case_name,
+            target,
+        } => {
+            indent(out, spaces);
+            let vname = sanitize_ident(variant_name);
+            let cname = sanitize_ident(case_name);
+            out.push_str("(wasmBool (match (");
+            write_expr(out, target, effectful, 0);
+            let _ = write!(out, ") with | {vname}.{cname} _ => true | _ => false))");
+        }
+        Expr::VariantCast {
+            variant_name,
+            case_name,
+            target,
+            ..
+        } => {
+            indent(out, spaces);
+            let vname = sanitize_ident(variant_name);
+            let cname = sanitize_ident(case_name);
+            out.push_str("(match (");
+            write_expr(out, target, effectful, 0);
+            let _ = write!(
+                out,
+                ") with | {vname}.{cname} v => Except.ok v | _ => Except.error Trap.castFailure)"
+            );
+        }
+        Expr::MatchVariantCase {
+            variant_name,
+            case_name,
+            scrutinee,
+            bind_var,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            indent(out, spaces);
+            let vname = sanitize_ident(variant_name);
+            let cname = sanitize_ident(case_name);
+            out.push_str("match (");
+            write_expr(out, scrutinee, effectful, 0);
+            let _ = writeln!(out, ") with");
+            indent(out, spaces);
+            let _ = write!(out, "| {vname}.{cname} {} => ", sanitize_ident(bind_var));
+            write_expr(out, matched_branch, effectful, 0);
+            let _ = writeln!(out);
+            indent(out, spaces);
+            out.push_str("| _ => ");
+            write_expr(out, fallback_branch, effectful, 0);
+        }
         Expr::Call { func, args } => {
             indent(out, spaces);
             let _ = write!(out, "({}", sanitize_ident(func));
@@ -223,6 +392,9 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             match kind {
                 TrapKind::Unreachable => out.push_str("(Except.error Trap.unreachable)"),
                 TrapKind::OutOfFuel => out.push_str("(Except.error Trap.outOfFuel)"),
+                TrapKind::OutOfBounds => out.push_str("(Except.error Trap.outOfBounds)"),
+                TrapKind::NullRef => out.push_str("(Except.error Trap.nullRef)"),
+                TrapKind::CastFailure => out.push_str("(Except.error Trap.castFailure)"),
             }
         }
         Expr::Ok(inner) => {

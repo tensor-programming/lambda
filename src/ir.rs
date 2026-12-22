@@ -3,6 +3,8 @@
 //! Designed as a small, pure, homoiconic core that emits cleanly to S-expressions,
 //! Lean 4, and Rocq (Coq).
 
+use std::collections::HashSet;
+
 /// Bit width of an integer scalar operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntWidth {
@@ -23,8 +25,23 @@ pub enum Ty {
     Bool,
     /// Unit type for void-returning functions.
     Unit,
+    /// UTF-8 string type (Component Model / WIT `string`).
+    String,
+    /// Immutable WasmGC array / WIT `list<T>`.
+    Array(Box<Ty>),
+    /// Nullable WasmGC reference `(ref null $T)` / WIT `option<T>`.
+    Option(Box<Ty>),
+    /// Component Model / WIT `result<T, E>` (distinct from the `WasmRes` trap monad).
+    Result {
+        /// Success payload type.
+        ok: Box<Ty>,
+        /// Error payload type.
+        err: Box<Ty>,
+    },
     /// Named WasmGC struct type.
     Struct(String),
+    /// Named variant / tagged union type (WasmGC subtype family or WIT `variant`/`enum`).
+    Variant(String),
 }
 
 impl Ty {
@@ -34,7 +51,14 @@ impl Ty {
         match self {
             Self::I32 => Some(IntWidth::I32),
             Self::I64 => Some(IntWidth::I64),
-            Self::Bool | Self::Unit | Self::Struct(_) => None,
+            Self::Bool
+            | Self::Unit
+            | Self::String
+            | Self::Array(_)
+            | Self::Option(_)
+            | Self::Result { .. }
+            | Self::Struct(_)
+            | Self::Variant(_) => None,
         }
     }
 }
@@ -48,13 +72,33 @@ pub struct FieldDef {
     pub ty: Ty,
 }
 
-/// Algebraic product (struct) type definition lifted from WasmGC.
+/// Algebraic product (struct) type definition lifted from WasmGC or WIT `record`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
     /// Canonical struct name.
     pub name: String,
     /// Ordered list of fields.
     pub fields: Vec<FieldDef>,
+    /// Whether this struct participates in a recursive type cycle (emitted as `Inductive` in Rocq).
+    pub is_recursive: bool,
+}
+
+/// Single arm inside a [`VariantDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantCase {
+    /// Case name (for WasmGC subtype variants, matches the subtype struct name).
+    pub name: String,
+    /// Optional payload type (`None` for unit/enum cases).
+    pub payload: Option<Ty>,
+}
+
+/// Tagged union / sum type definition lifted from a WasmGC subtype hierarchy or WIT `variant`/`enum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDef {
+    /// Canonical variant name.
+    pub name: String,
+    /// Ordered list of cases.
+    pub cases: Vec<VariantCase>,
 }
 
 /// External effect declaration lifted from a WebAssembly function import.
@@ -215,6 +259,12 @@ pub enum TrapKind {
     Unreachable,
     /// Fuel exhausted in a loop or recursive function.
     OutOfFuel,
+    /// Array access index out of bounds.
+    OutOfBounds,
+    /// Dereference of a null WasmGC reference.
+    NullRef,
+    /// Failed WasmGC subtype cast (`ref.cast`).
+    CastFailure,
 }
 
 /// Pure, strongly-typed functional expression.
@@ -284,6 +334,115 @@ pub enum Expr {
         field_name: String,
         /// Struct value expression.
         target: Box<Expr>,
+    },
+    /// Allocate an immutable WasmGC array filled with `init` of length `len`.
+    ArrayNew {
+        /// Element type.
+        elem_ty: Ty,
+        /// Repeated initial element value.
+        init: Box<Expr>,
+        /// Length (`i32`, unsigned).
+        len: Box<Expr>,
+    },
+    /// Allocate an immutable WasmGC array from fixed element expressions.
+    ArrayNewFixed {
+        /// Element type.
+        elem_ty: Ty,
+        /// Ordered element expressions.
+        elements: Vec<Expr>,
+    },
+    /// Read an element from an immutable WasmGC array (traps with `OutOfBounds` if `index >= len`).
+    ArrayGet {
+        /// Element type.
+        elem_ty: Ty,
+        /// Array expression.
+        array: Box<Expr>,
+        /// Index expression (`i32`, unsigned).
+        index: Box<Expr>,
+    },
+    /// Length of an immutable WasmGC array (`i32`).
+    ArrayLen {
+        /// Array expression.
+        array: Box<Expr>,
+    },
+    /// Typed null reference (`None : option elem_ty`).
+    None {
+        /// Underlying non-null element type.
+        elem_ty: Ty,
+    },
+    /// Wrap a non-null value as nullable (`Some v`).
+    Some(Box<Expr>),
+    /// Returns `1` (`i32`) if the nullable reference is null, else `0`.
+    IsNull(Box<Expr>),
+    /// Unwrap a nullable reference (traps with `NullRef` if `None`).
+    UnwrapNonNull {
+        /// Underlying non-null element type.
+        elem_ty: Ty,
+        /// Nullable reference expression.
+        target: Box<Expr>,
+    },
+    /// Pattern match on a nullable reference (`option`).
+    MatchOption {
+        /// Nullable reference scrutinee.
+        scrutinee: Box<Expr>,
+        /// Branch evaluated when `None`.
+        none_branch: Box<Expr>,
+        /// Bound variable name for the unwrapped value when `Some`.
+        some_var: String,
+        /// Unwrapped value type.
+        some_ty: Ty,
+        /// Branch evaluated when `Some`.
+        some_branch: Box<Expr>,
+        /// Unwrapped result type of both branches.
+        result_ty: Ty,
+    },
+    /// Construct a variant value (`Variant_Case` or `Variant_Case payload`).
+    VariantNew {
+        /// Variant type name.
+        variant_name: String,
+        /// Case name.
+        case_name: String,
+        /// Optional payload expression.
+        payload: Option<Box<Expr>>,
+    },
+    /// Test whether a variant value matches `case_name` (`1` or `0` as `i32`).
+    VariantTest {
+        /// Variant type name.
+        variant_name: String,
+        /// Target case name.
+        case_name: String,
+        /// Variant value expression.
+        target: Box<Expr>,
+    },
+    /// Downcast a variant value to `case_name` (traps with `CastFailure` if mismatched).
+    VariantCast {
+        /// Variant type name.
+        variant_name: String,
+        /// Target case name.
+        case_name: String,
+        /// Variant value expression.
+        target: Box<Expr>,
+        /// Payload type of `case_name`.
+        result_ty: Ty,
+    },
+    /// Pattern match a single case of a variant (`br_on_cast`).
+    MatchVariantCase {
+        /// Variant type name.
+        variant_name: String,
+        /// Target case name.
+        case_name: String,
+        /// Variant value scrutinee.
+        scrutinee: Box<Expr>,
+        /// Bound variable name for the downcast payload on match.
+        bind_var: String,
+        /// Payload type of `case_name`.
+        bind_ty: Ty,
+        /// Branch evaluated when `scrutinee` matches `case_name`.
+        matched_branch: Box<Expr>,
+        /// Branch evaluated otherwise.
+        fallback_branch: Box<Expr>,
+        /// Unwrapped result type of both branches.
+        result_ty: Ty,
     },
     /// Call an internal module function.
     Call {
@@ -400,9 +559,11 @@ pub struct FuncDef {
 /// Complete lifted module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
-    /// Lifted WasmGC struct definitions.
+    /// Lifted WasmGC struct / WIT `record` definitions.
     pub structs: Vec<StructDef>,
-    /// Lifted imported host effects.
+    /// Lifted WasmGC subtype variant / WIT `variant` & `enum` definitions.
+    pub variants: Vec<VariantDef>,
+    /// Lifted imported host effects / WIT interface functions.
     pub effects: Vec<EffectDecl>,
     /// Lifted local functions.
     pub functions: Vec<FuncDef>,
@@ -410,7 +571,25 @@ pub struct Module {
     pub exports: Vec<(String, String)>,
 }
 
-/// Sanitizes a Wasm identifier so it is valid in Lean 4 and Rocq/Coq.
+/// Reserved Rocq/Coq, Lean 4, and prelude identifiers escaped by [`sanitize_ident`].
+const RESERVED_IDENTS: &[&str] = &[
+    // Rocq / Coq keywords & commands
+    "as", "at", "cofix", "else", "end", "exists", "exists2", "fix", "for", "forall", "fun", "if",
+    "IF", "in", "let", "match", "mod", "Prop", "return", "Set", "then", "Type", "using", "where",
+    "with", "Definition", "Fixpoint", "Inductive", "Record", "Theorem", "Lemma", "Proof", "Qed",
+    "Require", "Import", "From", "Open", "Scope", "Module", "End", "Section", "Variable", "Axiom",
+    "Parameter", "Check", "Print", "Eval", "Compute",
+    // Lean 4 keywords
+    "def", "theorem", "lemma", "structure", "inductive", "class", "instance", "namespace", "open",
+    "import", "do", "by", "have", "show", "from", "true", "false", "while", "break", "continue",
+    "mut", "abbrev", "opaque", "axiom", "partial", "unsafe", "private", "protected", "Sort",
+    // Reserved prelude symbols
+    "WasmI32", "WasmI64", "WasmRes", "Trap", "Ok", "Err", "Effects", "WitResult", "WitOk",
+    "WitErr", "eff", "fuel", "fuel_rec", "list", "option", "string", "unit", "bool", "nat",
+    "Some", "None",
+];
+
+/// Sanitizes a Wasm/WIT identifier and escapes reserved Rocq, Lean 4, and prelude names.
 #[must_use]
 pub fn sanitize_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -426,9 +605,43 @@ pub fn sanitize_ident(raw: &str) -> String {
         }
     }
     if out.is_empty() {
-        out.push_str("_unnamed");
+        return "_unnamed".to_string();
     }
-    out
+    if RESERVED_IDENTS.contains(&out.as_str()) {
+        format!("w_{out}")
+    } else {
+        out
+    }
+}
+
+/// Allocates collision-free sanitized identifiers within a single namespace.
+#[derive(Debug, Default)]
+pub struct NameScope {
+    used: HashSet<String>,
+}
+
+impl NameScope {
+    /// Creates an empty identifier scope.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sanitizes `raw` and appends `_1`, `_2`, ... if the sanitized name is already taken.
+    pub fn fresh_unique(&mut self, raw: &str) -> String {
+        let base = sanitize_ident(raw);
+        if self.used.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -436,11 +649,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_ident_normalizes_invalid_chars_and_leading_digits() {
+    fn sanitize_ident_normalizes_and_escapes_keywords() {
         assert_eq!(sanitize_ident("can_withdraw"), "can_withdraw");
         assert_eq!(sanitize_ident("db/load-account.v1"), "db_load_account_v1");
         assert_eq!(sanitize_ident("0abc"), "_0abc");
         assert_eq!(sanitize_ident(""), "_unnamed");
+        assert_eq!(sanitize_ident("match"), "w_match");
+        assert_eq!(sanitize_ident("end"), "w_end");
+        assert_eq!(sanitize_ident("Definition"), "w_Definition");
+        assert_eq!(sanitize_ident("theorem"), "w_theorem");
+        assert_eq!(sanitize_ident("WasmI32"), "w_WasmI32");
+        assert_eq!(sanitize_ident("fuel"), "w_fuel");
+    }
+
+    #[test]
+    fn name_scope_disambiguates_collisions() {
+        let mut scope = NameScope::new();
+        assert_eq!(scope.fresh_unique("foo-bar"), "foo_bar");
+        assert_eq!(scope.fresh_unique("foo_bar"), "foo_bar_1");
+        assert_eq!(scope.fresh_unique("foo.bar"), "foo_bar_2");
+        assert_eq!(scope.fresh_unique("match"), "w_match");
+        assert_eq!(scope.fresh_unique("w_match"), "w_match_1");
     }
 
     #[test]
@@ -468,6 +697,8 @@ mod tests {
         assert_eq!(Ty::I32.int_width(), Some(IntWidth::I32));
         assert_eq!(Ty::I64.int_width(), Some(IntWidth::I64));
         assert_eq!(Ty::Unit.int_width(), None);
+        assert_eq!(Ty::String.int_width(), None);
         assert_eq!(Ty::Struct("A".to_string()).int_width(), None);
+        assert_eq!(Ty::Variant("V".to_string()).int_width(), None);
     }
 }

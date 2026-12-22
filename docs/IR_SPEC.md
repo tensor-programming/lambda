@@ -15,9 +15,14 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | --- | --- | --- |
 | `i32` | `Ty::I32` | 32-bit integer scalar (`WasmI32 := bv 32` in Rocq/Coq; `Int` in Lean 4 prototype) |
 | `i64` | `Ty::I64` | 64-bit integer scalar (`WasmI64 := bv 64` in Rocq/Coq; `Int` in Lean 4 prototype) |
-| `bool` | `Ty::Bool` | Boolean type (reserved for future typed boolean operations / WIT) |
+| `bool` | `Ty::Bool` | Boolean type (Component Model / WIT `bool`) |
 | `unit` | `Ty::Unit` | Unit type for void-returning functions |
-| `(ref Name)` | `Ty::Struct(Name)` | Immutable WasmGC struct reference |
+| `string` | `Ty::String` | UTF-8 string type (Component Model / WIT `string`) |
+| `(array T)` | `Ty::Array(T)` | Immutable WasmGC array / WIT `list<T>` (`list T` in Rocq/Coq) |
+| `(option T)` | `Ty::Option(T)` | Nullable WasmGC reference `(ref null $T)` / WIT `option<T>` (`option T`) |
+| `(result T E)` | `Ty::Result { ok: T, err: E }` | Component Model / WIT `result<T, E>` (`WitResult T E`, distinct from `WasmRes`) |
+| `(ref Name)` | `Ty::Struct(Name)` | Immutable WasmGC struct reference or WIT `record` |
+| `(variant-ref Name)` | `Ty::Variant(Name)` | Tagged union (1-level empty-base WasmGC subtype family or WIT `variant`/`enum`) |
 
 ## Module Items (`Module`)
 
@@ -35,8 +40,10 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 )
 ```
 
-- `(struct Name (field ty) ...)` — lifted from a WasmGC `struct` type with immutable value/ref fields.
-- `(effect mod/name ((p0 ty) ...) ret)` — lifted from a Wasm function import `(import "mod" "name" (func ...))`.
+- `(struct Name (field ty) ...)` — lifted from a non-recursive WasmGC `struct` or WIT `record`.
+- `(struct-rec Name (field ty) ...)` — recursive WasmGC `struct` or WIT `record` (emitted as `Inductive` + projection `Definition`s in Rocq).
+- `(variant Name (Case) (Case ty) ...)` — tagged union lifted from a 1-level empty-base WasmGC subtype hierarchy or WIT `variant`/`enum`.
+- `(effect mod/name ((p0 ty) ...) ret)` — lifted from a Wasm function import `(import "mod" "name" (func ...))` or WIT `func`.
 - `(def name ((p ty) ...) ret expr)` — pure non-trapping function (`uses_effects = false`, `can_trap = false`).
 - `(def-eff name ((p ty) ...) ret expr)` — effectful non-trapping function (`uses_effects = true`, `can_trap = false`); receives `(eff : Effects)` in Lean 4 / Rocq.
 - `(def-trap name ((p ty) ...) (res ret) expr)` — pure trapping function (`uses_effects = false`, `can_trap = true`); returns `WasmRes ret` in Rocq.
@@ -52,7 +59,7 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Let binding | `(let (name ty) value body)` | Immutable ANF binding preserving evaluation order |
 | Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr, eq, ne, lt_s, le_s, gt_s, ge_s, lt_u, le_u, gt_u, ge_u}` |
 | Unary op | `(<op> operand)` | `eqz`, `clz`, `ctz`, `popcnt`, `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `extend8_s`, `extend16_s`, `i64.extend32_s` |
-| Trap | `(trap unreachable)` / `(trap out_of_fuel)` | Explicit runtime trap inside `WasmRes` |
+| Trap | `(trap unreachable)` / `(trap out_of_fuel)` / `(trap out_of_bounds)` / `(trap null_ref)` / `(trap cast_failure)` | Explicit runtime trap inside `WasmRes` |
 | Ok | `(ok expr)` | Pure value lifted into `WasmRes` |
 | Try-let | `(try-let (name ty) value body)` | Monadic bind (`wasm_bind value (fun name : ty => body)`) |
 | Join-point continuation | `(let-cont (name ((p ty) ...) ret) fun_body body)` | Local continuation for structured `block`/`br`/`br_if`/`br_table` and live-out local mutations |
@@ -63,6 +70,16 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Conditional | `(if (result ty) cond then else)` | Branch taken when `cond != 0`; also used to lift `select` |
 | Struct construct | `(struct.new Name f0 f1 ...)` | Fields in declaration order |
 | Struct read | `(struct.get Name.field target)` | Named field projection |
+| Array new | `(array.new T init len)` | Allocate immutable array of length `len` filled with `init` |
+| Array fixed | `(array.new_fixed T e0 e1 ...)` | Allocate immutable array from fixed element list |
+| Array read | `(array.get T arr idx)` | Read element (traps `out_of_bounds` when `idx >= len`) |
+| Array length | `(array.len arr)` | Array length (`i32`) |
+| Null / Some | `(none T)` / `(some expr)` | Nullable reference constructors (`option T`) |
+| Null check / unwrap | `(is-null expr)` / `(unwrap-non-null T expr)` | Returns `i32` flag / traps `null_ref` if `None` |
+| Option match | `(match-option (result R) scrut (none nb) (some (x T) sb))` | Lowered from `br_on_null` / `br_on_non_null` |
+| Variant construct | `(variant.new V.C [payload])` | Construct tagged union value |
+| Variant test / cast | `(variant.test V.C expr)` / `(variant.cast V.C T expr)` | Subtype test (`i32`) / downcast (traps `cast_failure`) |
+| Variant match | `(match-variant (result R) V.C scrut (C (x T) mb) (default fb))` | Single-case downcast match lowered from `br_on_cast` |
 | Internal call | `(call func arg0 arg1 ...)` | Threads `eff` automatically if callee has `uses_effects = true` |
 | Effect call | `(effect-call name arg0 arg1 ...)` | Always bound to a fresh `let` so effect order is preserved |
 | Unit | `()` | Unit literal |
@@ -87,6 +104,12 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | `bool` | `Bool` | `bool` |
 | `unit` / `()` | `Unit` / `()` | `unit` / `tt` |
 | `(struct S (f ty) ...)` | `structure S where f : ty` | `Record S := mk_S { f : ty; }.` |
+| `(struct-rec S (f ty) ...)` | `inductive S where \| mk (f : ty) ...` | `Inductive S : Type := \| mk_S (f : ty) ...` + projections |
+| `(variant V (C [ty]) ...)` | `inductive V where \| C : ty -> V` | `Inductive V : Type := \| V_C : ty -> V.` |
+| `string` / `(array T)` / `(option T)` / `(result T E)` | `String` / `(List T)` / `(Option T)` / `(Except E T)` | `string` / `(list T)` / `(option T)` / `(WitResult T E)` |
+| `(array.new T i n)` / `(array.len a)` / `(array.get T a idx)` | `(wasmArrayNew i n)` / `(wasmArrayLen a)` / `(wasmArrayGet a idx)` | `(wasm_array_new i n)` / `(wasm_array_len a)` / `(wasm_array_get a idx)` |
+| `(none T)` / `(some e)` / `(is-null e)` / `(unwrap-non-null T e)` | `(@Option.none T)` / `(Option.some e)` / `(wasmIsNull e)` / `(wasmUnwrapNonNull e)` | `(@None T)` / `(Some e)` / `(wasm_is_null e)` / `(wasm_unwrap_non_null e)` |
+| `(variant.new V.C p)` / `(variant.test V.C e)` / `(variant.cast V.C T e)` | `(V.C p)` / `match ...` | `(V_C p)` / `(wasm_bool (match ...))` / `(match ... with \| V_C v => Ok v \| _ => Err TrapCastFailure end)` |
 | `(effect m/e (p...) ret)` | field `e : p -> ... -> ret` on `structure Effects` | field `e : p -> ... -> ret;` on `Record Effects` |
 | `add` / `sub` / `mul` | `+` / `-` / `*` | `bv_add` / `bv_sub` / `bv_mul` |
 | `div_s` / `div_u` / `rem_s` / `rem_u` | `Int.tdiv` / `Int.ediv` / `Int.tmod` / `Int.emod` | `bv_div_s` / `bv_div_u` / `bv_rem_s` / `bv_rem_u` (returning `WasmRes`) |
@@ -110,6 +133,6 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | `(call f ...)` | `(f ...)` (or `(f eff ...)`) | `(f ...)` (or `(f eff ...)`) |
 | `(effect-call e ...)` | `(eff.e ...)` | `(e eff ...)` |
 
-## Identifier Sanitization
+## Identifier Sanitization & Disambiguation
 
-`sanitize_ident` in [src/ir.rs](../src/ir.rs) replaces characters outside `[A-Za-z0-9_]` with `_`, prefixes leading digits with `_`, and maps empty strings to `_unnamed`. Reserved keyword escaping and collision disambiguation are not yet implemented (see [README.md](../README.md#phase-3-richer-types--component-model-wit)).
+`sanitize_ident` in [src/ir.rs](../src/ir.rs) replaces characters outside `[A-Za-z0-9_]` with `_`, prefixes leading digits with `_`, maps empty strings to `_unnamed`, and prefixes reserved Rocq/Coq, Lean 4, and `WasmBV` prelude identifiers (such as `match`, `end`, `let`, `fun`, `Type`, `Prop`, `Ok`, `Err`, `Some`, `None`, `fuel`, etc.) with `w_`. `NameScope` tracks used sanitized names per scope and appends `_1`, `_2`, ... whenever two distinct source identifiers collide after sanitization (e.g., `$foo-bar` and `$foo_bar` become `foo_bar` and `foo_bar_1`).

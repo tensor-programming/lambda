@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::ir::{BinOp, Expr, FuncDef, IntWidth, Module, TrapKind, Ty, UnOp, sanitize_ident};
+use crate::ir::{
+    BinOp, Expr, FuncDef, IntWidth, Module, StructDef, TrapKind, Ty, UnOp, VariantDef,
+    sanitize_ident,
+};
 
 /// Self-contained fixed-width WebAssembly bitvector prelude (`WasmBV.v`).
 pub const ROCQ_PRELUDE: &str = include_str!("../../rocq/WasmBV.v");
@@ -19,7 +22,7 @@ pub fn emit_rocq(module: &Module) -> String {
         "   Uses exact fixed-width 32-bit and 64-bit bitvectors from `WasmBV`. *)"
     );
     let _ = writeln!(out);
-    let _ = writeln!(out, "From Coq Require Import ZArith Bool.");
+    let _ = writeln!(out, "From Coq Require Import ZArith Bool List String.");
     let _ = writeln!(out, "Require Import WasmBV.");
     let _ = writeln!(out, "Open Scope Z_scope.");
     let _ = writeln!(out);
@@ -49,6 +52,7 @@ pub fn emit_rocq_standalone(module: &Module) -> String {
 struct RocqCtx<'a> {
     effectful: &'a HashSet<&'a str>,
     fueled: &'a HashSet<&'a str>,
+    variants: &'a HashMap<&'a str, &'a VariantDef>,
     in_trap: bool,
     current_fuel: Option<String>,
     rec_fuel: Option<String>,
@@ -68,17 +72,13 @@ fn write_rocq_body(out: &mut String, module: &Module) {
         .filter(|f| f.uses_fuel)
         .map(|f| f.name.as_str())
         .collect();
+    let variant_map: HashMap<&str, &VariantDef> = module
+        .variants
+        .iter()
+        .map(|v| (v.name.as_str(), v))
+        .collect();
 
-    for st in &module.structs {
-        let sname = sanitize_ident(&st.name);
-        let _ = writeln!(out, "Record {sname} := mk_{sname} {{");
-        for field in &st.fields {
-            let fname = sanitize_ident(&field.name);
-            let _ = writeln!(out, "  {fname} : {};", ty_rocq(&field.ty));
-        }
-        let _ = writeln!(out, "}}.");
-        let _ = writeln!(out);
-    }
+    emit_types(out, &module.structs, &module.variants);
 
     if !module.effects.is_empty() {
         let _ = writeln!(out, "Record Effects := mk_Effects {{");
@@ -96,8 +96,7 @@ fn write_rocq_body(out: &mut String, module: &Module) {
 
     let sccs = compute_sccs(&module.functions);
     for scc in sccs {
-        let is_rec_group =
-            scc.len() > 1 || module.functions[scc[0]].is_recursive;
+        let is_rec_group = scc.len() > 1 || module.functions[scc[0]].is_recursive;
         if is_rec_group {
             for (pos, &idx) in scc.iter().enumerate() {
                 let func = &module.functions[idx];
@@ -109,6 +108,7 @@ fn write_rocq_body(out: &mut String, module: &Module) {
                 let mut ctx = RocqCtx {
                     effectful: &effectful_funcs,
                     fueled: &fueled_funcs,
+                    variants: &variant_map,
                     in_trap: true,
                     current_fuel: Some("fuel_rec".to_string()),
                     rec_fuel: Some("fuel_rec".to_string()),
@@ -129,6 +129,7 @@ fn write_rocq_body(out: &mut String, module: &Module) {
             let mut ctx = RocqCtx {
                 effectful: &effectful_funcs,
                 fueled: &fueled_funcs,
+                variants: &variant_map,
                 in_trap: func.can_trap,
                 current_fuel: func.uses_fuel.then(|| "fuel".to_string()),
                 rec_fuel: None,
@@ -138,6 +139,174 @@ fn write_rocq_body(out: &mut String, module: &Module) {
             let _ = writeln!(out, ".");
             let _ = writeln!(out);
         }
+    }
+}
+
+enum TypeItem<'a> {
+    Struct(&'a StructDef),
+    Variant(&'a VariantDef),
+}
+
+fn emit_types(out: &mut String, structs: &[StructDef], variants: &[VariantDef]) {
+    let mut items: Vec<TypeItem<'_>> = Vec::with_capacity(structs.len() + variants.len());
+    for s in structs {
+        items.push(TypeItem::Struct(s));
+    }
+    for v in variants {
+        items.push(TypeItem::Variant(v));
+    }
+    if items.is_empty() {
+        return;
+    }
+
+    let name_to_idx: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let name = match item {
+                TypeItem::Struct(s) => s.name.as_str(),
+                TypeItem::Variant(v) => v.name.as_str(),
+            };
+            (name, i)
+        })
+        .collect();
+
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(items.len());
+    for item in &items {
+        let mut deps = Vec::new();
+        match item {
+            TypeItem::Struct(s) => {
+                for f in &s.fields {
+                    collect_ty_deps(&f.ty, &name_to_idx, &mut deps);
+                }
+            }
+            TypeItem::Variant(v) => {
+                for c in &v.cases {
+                    if let Some(pt) = &c.payload {
+                        collect_ty_deps(pt, &name_to_idx, &mut deps);
+                    }
+                }
+            }
+        }
+        adj.push(deps);
+    }
+
+    let sccs = tarjan_sccs(&adj);
+    for scc in sccs {
+        if scc.len() == 1 {
+            match &items[scc[0]] {
+                TypeItem::Struct(s) if !s.is_recursive => {
+                    let sname = sanitize_ident(&s.name);
+                    let _ = writeln!(out, "Record {sname} := mk_{sname} {{");
+                    for field in &s.fields {
+                        let fname = sanitize_ident(&field.name);
+                        let _ = writeln!(out, "  {fname} : {};", ty_rocq(&field.ty));
+                    }
+                    let _ = writeln!(out, "}}.");
+                    let _ = writeln!(out);
+                }
+                TypeItem::Struct(s) => {
+                    write_inductive_struct(out, "Inductive", s);
+                    let _ = writeln!(out, ".");
+                    let _ = writeln!(out);
+                    write_struct_projections(out, s);
+                }
+                TypeItem::Variant(v) => {
+                    write_inductive_variant(out, "Inductive", v);
+                    let _ = writeln!(out, ".");
+                    let _ = writeln!(out);
+                }
+            }
+        } else {
+            // Mutual recursive type group (`Inductive ... with ... .`)
+            for (pos, &idx) in scc.iter().enumerate() {
+                let kw = if pos == 0 { "Inductive" } else { "with" };
+                match &items[idx] {
+                    TypeItem::Struct(s) => write_inductive_struct(out, kw, s),
+                    TypeItem::Variant(v) => write_inductive_variant(out, kw, v),
+                }
+                if pos + 1 < scc.len() {
+                    let _ = writeln!(out);
+                }
+            }
+            let _ = writeln!(out, ".");
+            let _ = writeln!(out);
+            for &idx in &scc {
+                if let TypeItem::Struct(s) = &items[idx] {
+                    write_struct_projections(out, s);
+                }
+            }
+        }
+    }
+}
+
+fn write_inductive_struct(out: &mut String, kw: &str, s: &StructDef) {
+    let sname = sanitize_ident(&s.name);
+    let _ = writeln!(out, "{kw} {sname} : Type :=");
+    let _ = write!(out, "| mk_{sname}");
+    for field in &s.fields {
+        let fname = sanitize_ident(&field.name);
+        let _ = write!(out, " ({fname} : {})", ty_rocq(&field.ty));
+    }
+}
+
+fn write_struct_projections(out: &mut String, s: &StructDef) {
+    let sname = sanitize_ident(&s.name);
+    for (fidx, field) in s.fields.iter().enumerate() {
+        let fname = sanitize_ident(&field.name);
+        let _ = write!(out, "Definition {fname} (s : {sname}) : {} := ", ty_rocq(&field.ty));
+        let _ = write!(out, "match s with mk_{sname}");
+        for j in 0..s.fields.len() {
+            if j == fidx {
+                let _ = write!(out, " v");
+            } else {
+                let _ = write!(out, " _");
+            }
+        }
+        let _ = writeln!(out, " => v end.");
+    }
+    if !s.fields.is_empty() {
+        let _ = writeln!(out);
+    }
+}
+
+fn write_inductive_variant(out: &mut String, kw: &str, v: &VariantDef) {
+    let vname = sanitize_ident(&v.name);
+    let _ = write!(out, "{kw} {vname} : Type :=");
+    for case in &v.cases {
+        let cname = variant_ctor_name(&v.name, &case.name);
+        match &case.payload {
+            Some(pty) => {
+                let _ = write!(out, "\n| {cname} : {} -> {vname}", ty_rocq(pty));
+            }
+            None => {
+                let _ = write!(out, "\n| {cname} : {vname}");
+            }
+        }
+    }
+}
+
+fn variant_ctor_name(variant_name: &str, case_name: &str) -> String {
+    format!(
+        "{}_{}",
+        sanitize_ident(variant_name),
+        sanitize_ident(case_name)
+    )
+}
+
+fn collect_ty_deps(ty: &Ty, name_to_idx: &HashMap<&str, usize>, out: &mut Vec<usize>) {
+    match ty {
+        Ty::Struct(n) | Ty::Variant(n) => {
+            if let Some(&idx) = name_to_idx.get(n.as_str()) {
+                out.push(idx);
+            }
+        }
+        Ty::Array(inner) | Ty::Option(inner) => collect_ty_deps(inner, name_to_idx, out),
+        Ty::Result { ok, err } => {
+            collect_ty_deps(ok, name_to_idx, out);
+            collect_ty_deps(err, name_to_idx, out);
+        }
+        Ty::I32 | Ty::I64 | Ty::Bool | Ty::Unit | Ty::String => {}
     }
 }
 
@@ -163,8 +332,6 @@ fn write_func_sig(out: &mut String, keyword: &str, func: &FuncDef, is_fixpoint: 
     }
 }
 
-/// Computes strongly connected components in reverse topological order (callees before callers)
-/// using Tarjan's algorithm.
 fn compute_sccs(functions: &[FuncDef]) -> Vec<Vec<usize>> {
     let name_to_idx: HashMap<&str, usize> = functions
         .iter()
@@ -178,7 +345,11 @@ fn compute_sccs(functions: &[FuncDef]) -> Vec<Vec<usize>> {
         collect_func_calls(&func.body, &name_to_idx, &mut callees);
         adj.push(callees);
     }
+    tarjan_sccs(&adj)
+}
 
+/// Computes strongly connected components in reverse topological order (dependencies first).
+fn tarjan_sccs(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     struct Tarjan<'a> {
         adj: &'a [Vec<usize>],
         index: usize,
@@ -222,9 +393,9 @@ fn compute_sccs(functions: &[FuncDef]) -> Vec<Vec<usize>> {
         }
     }
 
-    let n = functions.len();
+    let n = adj.len();
     let mut t = Tarjan {
-        adj: &adj,
+        adj,
         index: 0,
         indices: vec![None; n],
         lowlink: vec![0; n],
@@ -242,7 +413,8 @@ fn compute_sccs(functions: &[FuncDef]) -> Vec<Vec<usize>> {
 
 fn collect_func_calls(expr: &Expr, name_to_idx: &HashMap<&str, usize>, out: &mut Vec<usize>) {
     match expr {
-        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => {}
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } | Expr::None { .. } => {
+        }
         Expr::Call { func, args } => {
             if let Some(&idx) = name_to_idx.get(func.as_str()) {
                 out.push(idx);
@@ -253,7 +425,8 @@ fn collect_func_calls(expr: &Expr, name_to_idx: &HashMap<&str, usize>, out: &mut
         }
         Expr::CallCont { args, .. }
         | Expr::CallLoop { args, .. }
-        | Expr::EffectCall { args, .. } => {
+        | Expr::EffectCall { args, .. }
+        | Expr::ArrayNewFixed { elements: args, .. } => {
             for a in args {
                 collect_func_calls(a, name_to_idx, out);
             }
@@ -272,12 +445,38 @@ fn collect_func_calls(expr: &Expr, name_to_idx: &HashMap<&str, usize>, out: &mut
             collect_func_calls(loop_body, name_to_idx, out);
             collect_func_calls(body, name_to_idx, out);
         }
-        Expr::BinOp { lhs, rhs, .. } => {
+        Expr::BinOp { lhs, rhs, .. }
+        | Expr::ArrayNew {
+            init: lhs,
+            len: rhs,
+            ..
+        }
+        | Expr::ArrayGet {
+            array: lhs,
+            index: rhs,
+            ..
+        } => {
             collect_func_calls(lhs, name_to_idx, out);
             collect_func_calls(rhs, name_to_idx, out);
         }
-        Expr::UnOp { operand, .. } | Expr::Ok(operand) => {
-            collect_func_calls(operand, name_to_idx, out);
+        Expr::UnOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::ArrayLen { array: operand }
+        | Expr::Some(operand)
+        | Expr::IsNull(operand)
+        | Expr::UnwrapNonNull {
+            target: operand, ..
+        }
+        | Expr::VariantTest {
+            target: operand, ..
+        }
+        | Expr::VariantCast {
+            target: operand, ..
+        } => collect_func_calls(operand, name_to_idx, out),
+        Expr::VariantNew { payload, .. } => {
+            if let Some(p) = payload {
+                collect_func_calls(p, name_to_idx, out);
+            }
         }
         Expr::If {
             cond,
@@ -288,6 +487,26 @@ fn collect_func_calls(expr: &Expr, name_to_idx: &HashMap<&str, usize>, out: &mut
             collect_func_calls(cond, name_to_idx, out);
             collect_func_calls(then_branch, name_to_idx, out);
             collect_func_calls(else_branch, name_to_idx, out);
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            collect_func_calls(scrutinee, name_to_idx, out);
+            collect_func_calls(none_branch, name_to_idx, out);
+            collect_func_calls(some_branch, name_to_idx, out);
+        }
+        Expr::MatchVariantCase {
+            scrutinee,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            collect_func_calls(scrutinee, name_to_idx, out);
+            collect_func_calls(matched_branch, name_to_idx, out);
+            collect_func_calls(fallback_branch, name_to_idx, out);
         }
         Expr::Switch {
             scrutinee,
@@ -316,7 +535,11 @@ fn ty_rocq(ty: &Ty) -> String {
         Ty::I64 => "WasmI64".to_string(),
         Ty::Bool => "bool".to_string(),
         Ty::Unit => "unit".to_string(),
-        Ty::Struct(name) => sanitize_ident(name),
+        Ty::String => "string".to_string(),
+        Ty::Array(inner) => format!("(list {})", ty_rocq(inner)),
+        Ty::Option(inner) => format!("(option {})", ty_rocq(inner)),
+        Ty::Result { ok, err } => format!("(WitResult {} {})", ty_rocq(ok), ty_rocq(err)),
+        Ty::Struct(name) | Ty::Variant(name) => sanitize_ident(name),
     }
 }
 
@@ -335,6 +558,121 @@ fn write_expr(out: &mut String, expr: &Expr, ctx: &mut RocqCtx<'_>, spaces: usiz
         Expr::Var(name) => {
             indent(out, spaces);
             out.push_str(&sanitize_ident(name));
+        }
+        Expr::None { elem_ty } => {
+            indent(out, spaces);
+            let _ = write!(out, "(@None {})", ty_rocq(elem_ty));
+        }
+        Expr::Some(inner) => {
+            indent(out, spaces);
+            out.push_str("(Some ");
+            write_arg(out, inner, ctx);
+            out.push(')');
+        }
+        Expr::IsNull(target) => {
+            indent(out, spaces);
+            out.push_str("(wasm_is_null ");
+            write_arg(out, target, ctx);
+            out.push(')');
+        }
+        Expr::UnwrapNonNull { target, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasm_unwrap_non_null ");
+            write_arg(out, target, ctx);
+            out.push(')');
+        }
+        Expr::ArrayNew { init, len, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasm_array_new ");
+            write_arg(out, init, ctx);
+            out.push(' ');
+            write_arg(out, len, ctx);
+            out.push(')');
+        }
+        Expr::ArrayNewFixed { elem_ty, elements } => {
+            indent(out, spaces);
+            if elements.is_empty() {
+                let _ = write!(out, "(@nil {})", ty_rocq(elem_ty));
+            } else {
+                for el in elements {
+                    out.push_str("(cons ");
+                    write_arg(out, el, ctx);
+                    out.push(' ');
+                }
+                let _ = write!(out, "(@nil {})", ty_rocq(elem_ty));
+                for _ in elements {
+                    out.push(')');
+                }
+            }
+        }
+        Expr::ArrayGet { array, index, .. } => {
+            indent(out, spaces);
+            out.push_str("(wasm_array_get ");
+            write_arg(out, array, ctx);
+            out.push(' ');
+            write_arg(out, index, ctx);
+            out.push(')');
+        }
+        Expr::ArrayLen { array } => {
+            indent(out, spaces);
+            out.push_str("(wasm_array_len ");
+            write_arg(out, array, ctx);
+            out.push(')');
+        }
+        Expr::VariantNew {
+            variant_name,
+            case_name,
+            payload,
+        } => {
+            indent(out, spaces);
+            let ctor = variant_ctor_name(variant_name, case_name);
+            match payload {
+                Some(p) => {
+                    let _ = write!(out, "({ctor} ");
+                    write_arg(out, p, ctx);
+                    out.push(')');
+                }
+                None => out.push_str(&ctor),
+            }
+        }
+        Expr::VariantTest {
+            variant_name,
+            case_name,
+            target,
+        } => {
+            indent(out, spaces);
+            let ctor = variant_ctor_name(variant_name, case_name);
+            let is_single = ctx
+                .variants
+                .get(variant_name.as_str())
+                .is_some_and(|v| v.cases.len() == 1);
+            out.push_str("(wasm_bool (match ");
+            write_arg(out, target, ctx);
+            if is_single {
+                let _ = write!(out, " with | {ctor} _ => true end))");
+            } else {
+                let _ = write!(out, " with | {ctor} _ => true | _ => false end))");
+            }
+        }
+        Expr::VariantCast {
+            variant_name,
+            case_name,
+            target,
+            ..
+        } => {
+            indent(out, spaces);
+            let ctor = variant_ctor_name(variant_name, case_name);
+            let is_single = ctx
+                .variants
+                .get(variant_name.as_str())
+                .is_some_and(|v| v.cases.len() == 1);
+            out.push_str("(match ");
+            write_arg(out, target, ctx);
+            if is_single {
+                let _ = write!(out, " with | {ctor} v => Ok v end)");
+            } else {
+                let _ = write!(out, " with | {ctor} v => Ok v | _ => Err TrapCastFailure end)");
+            }
         }
         Expr::Let {
             name,
@@ -388,6 +726,59 @@ fn write_expr(out: &mut String, expr: &Expr, ctx: &mut RocqCtx<'_>, spaces: usiz
             let _ = writeln!(out, "else");
             write_expr(out, else_branch, ctx, spaces + 2);
             out.push(')');
+        }
+        Expr::MatchOption {
+            scrutinee,
+            none_branch,
+            some_var,
+            some_branch,
+            ..
+        } => {
+            indent(out, spaces);
+            out.push_str("(match ");
+            write_arg(out, scrutinee, ctx);
+            let _ = writeln!(out, " with");
+            indent(out, spaces);
+            let _ = writeln!(out, "| None =>");
+            write_expr(out, none_branch, ctx, spaces + 2);
+            let _ = writeln!(out);
+            indent(out, spaces);
+            let _ = writeln!(out, "| Some {} =>", sanitize_ident(some_var));
+            write_expr(out, some_branch, ctx, spaces + 2);
+            let _ = writeln!(out);
+            indent(out, spaces);
+            out.push_str("end)");
+        }
+        Expr::MatchVariantCase {
+            variant_name,
+            case_name,
+            scrutinee,
+            bind_var,
+            matched_branch,
+            fallback_branch,
+            ..
+        } => {
+            let ctor = variant_ctor_name(variant_name, case_name);
+            let is_single = ctx
+                .variants
+                .get(variant_name.as_str())
+                .is_some_and(|v| v.cases.len() == 1);
+            indent(out, spaces);
+            out.push_str("(match ");
+            write_arg(out, scrutinee, ctx);
+            let _ = writeln!(out, " with");
+            indent(out, spaces);
+            let _ = writeln!(out, "| {ctor} {} =>", sanitize_ident(bind_var));
+            write_expr(out, matched_branch, ctx, spaces + 2);
+            let _ = writeln!(out);
+            if !is_single {
+                indent(out, spaces);
+                let _ = writeln!(out, "| _ =>");
+                write_expr(out, fallback_branch, ctx, spaces + 2);
+                let _ = writeln!(out);
+            }
+            indent(out, spaces);
+            out.push_str("end)");
         }
         Expr::Switch {
             scrutinee,
@@ -473,7 +864,6 @@ fn write_expr(out: &mut String, expr: &Expr, ctx: &mut RocqCtx<'_>, spaces: usiz
             indent(out, spaces + 2);
             let _ = writeln!(out, "end in");
 
-            // Restore enclosing fuel for initial entry call in `body`.
             ctx.current_fuel = prev_fuel;
             let entry_fuel = ctx
                 .current_fuel
@@ -557,6 +947,9 @@ fn write_expr(out: &mut String, expr: &Expr, ctx: &mut RocqCtx<'_>, spaces: usiz
             match kind {
                 TrapKind::Unreachable => out.push_str("(Err TrapUnreachable)"),
                 TrapKind::OutOfFuel => out.push_str("(Err TrapOutOfFuel)"),
+                TrapKind::OutOfBounds => out.push_str("(Err TrapOutOfBounds)"),
+                TrapKind::NullRef => out.push_str("(Err TrapNullRef)"),
+                TrapKind::CastFailure => out.push_str("(Err TrapCastFailure)"),
             }
         }
         Expr::Ok(inner) => {
@@ -669,6 +1062,7 @@ mod tests {
     fn formats_negative_literals_and_trap_signatures() {
         let m = Module {
             structs: vec![],
+            variants: vec![],
             effects: vec![],
             functions: vec![FuncDef {
                 name: "neg".to_string(),
@@ -698,6 +1092,7 @@ mod tests {
     fn formats_let_fun_and_switch() {
         let m = Module {
             structs: vec![],
+            variants: vec![],
             effects: vec![],
             functions: vec![FuncDef {
                 name: "dispatch".to_string(),

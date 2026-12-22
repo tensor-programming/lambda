@@ -46,6 +46,7 @@ Supported CLI options:
 - `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`; omits to print to stdout)
 - `--standalone` (inlines `rocq/WasmBV.v` into the generated `.v` file so it compiles with no `WasmBV.vos` or `_CoqProject`)
 - `--emit-prelude` (also writes `WasmBV.v` into `-o <dir>` for exporting outside this repository; omitted by default so it does not shadow `rocq/WasmBV.v` under `_CoqProject`)
+- `--wit <file.wit>` (merges Component Model WIT domain type/effect definitions into a `.wat`/`.wasm` module; passing a `.wit` file directly as input emits its types and `Effects` record standalone)
 
 This repository includes a root [_CoqProject](_CoqProject) mapping `-Q rocq ""` and `-Q target/out ""` so VsCoq, CoqIDE, `rocq compile`, and `coqc` resolve `WasmBV` and generated modules automatically.
 
@@ -120,10 +121,11 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 | **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u`, `rotl`, `rotr`, `clz`, `ctz`, `popcnt` (`i32`/`i64`) | Floats |
 | **Conversions**          | `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `i32.extend8_s`, `i32.extend16_s`, `i64.extend8_s`, `i64.extend16_s`, `i64.extend32_s` | Sign-reinterpret/float conversions |
 | **Comparisons**          | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`)                    | —                                                                                                                |
-| **Traps**                | `div_s`/`div_u`/`rem_s`/`rem_u`, `unreachable`, `out_of_fuel` (lowered into `WasmRes` monad only for functions that can trap/use fuel) | — |
+| **Traps**                | `div_s`/`div_u`/`rem_s`/`rem_u`, `unreachable`, `out_of_fuel`, `out_of_bounds`, `null_ref`, `cast_failure` (lowered into `WasmRes` monad only for functions that can trap/use fuel) | — |
 | **Locals**               | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries, live-out local mutation across blocks/branches/loops (via join-point CPS) | — |
-| **Control flow**         | `block`, `loop`, `if`/`else`/`end`, `br`, `br_if`, `br_table`, `return`, direct & mutual recursion (fuel-bounded `Fixpoint`), `select`, `typed_select`, `nop`, `drop`, direct `call` | `call_indirect` |
-| **WasmGC types**         | Immutable `struct`, `struct.new`, `struct.get`                                                                     | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
+| **Control flow**         | `block`, `loop`, `if`/`else`/`end`, `br`, `br_if`, `br_table`, `br_on_null`, `br_on_non_null`, `br_on_cast`, `return`, direct & mutual recursion (fuel-bounded `Fixpoint`), `select`, `typed_select`, `nop`, `drop`, direct `call` | `call_indirect` |
+| **WasmGC types**         | Immutable `struct`, `struct.new`, `struct.get`, immutable `array` (`array.new`, `array.new_default`, `array.new_fixed`, `array.get`, `array.len`), recursive type groups (`rec`), nullable refs `(ref null $T)` (`ref.null`, `ref.is_null`, `ref.as_non_null`), 1-level empty-base subtype hierarchies (`ref.test`, `ref.cast`, `br_on_cast` lifted to tagged `VariantDef`) | Mutable struct/array fields (`struct.set`, `array.set`), packed fields (`i8`/`i16`), multi-level or non-empty-base subtyping, continuations, untyped refs |
+| **Component Model (WIT)** | Zero-dependency `.wit` parser (`src/wit.rs`) for `package`, `interface`, `record`, `variant`, `enum`, `type` aliases, `func`, `bool`, ints, `string`, `option<T>`, `list<T>`, `result<T, E>` | Resources, streams, futures, worlds with imports/exports wiring |
 | **Host boundary**        | Function imports lifted to `Effects`                                                                               | Non-function imports (memory, tables, globals)                                                                   |
 | **Memory & globals**     | None (pure value + WasmGC model)                                                                                   | Linear memory sections/loads/stores, global sections/ops                                                         |
 
@@ -153,9 +155,9 @@ Key prototype limitations to keep in mind:
 - [x] Support `loop` (including nested loops) and direct/mutual recursion using explicit fuel-bounded `Fixpoint` / `let fix` definitions returning `WasmRes` (`TrapOutOfFuel` on exhaustion), so Rocq/Coq accepts every function as structurally terminating.
 
 ### Phase 3: Richer Types & Component Model (WIT)
-- Support WasmGC immutable `array` types, recursive type groups (`rec`), and subtyping / tagged unions (`variant`).
-- Parse WebAssembly Component Model (WIT) metadata so high-level domain types (`bool`, `string`, `option<T>`, `result<T, E>`, `record`, `variant`, `list<T>`) map directly to idiomatic Lean 4 and Rocq/Coq ADTs instead of `i32` flags and raw structs.
-- Handle identifier collisions and reserved Lean/Rocq keywords cleanly in `sanitize_ident` (currently it only replaces invalid characters and leading digits).
+- [x] Support WasmGC immutable `array` types (`array.new`, `array.new_default`, `array.new_fixed`, `array.get`, `array.len`), recursive type groups (`rec` → `Inductive` + projections in Rocq), nullable references `(ref null $T)` (`option`, `ref.null`, `ref.is_null`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`), and 1-level empty-base subtype hierarchies lifted to algebraic `VariantDef` tagged unions (`ref.test`, `ref.cast`, `br_on_cast`), failing closed on multi-level/non-empty-base subtyping.
+- [x] Zero-dependency WebAssembly Component Model (WIT) metadata parser ([src/wit.rs](src/wit.rs), CLI `.wit` input & `--wit <file.wit>`) mapping `bool`, `string`, `option<T>`, `result<T, E>` (`WitResult`), `record`, `variant`, `enum`, and `list<T>` to idiomatic Rocq/Coq ADTs.
+- [x] Hardened `sanitize_ident` (Rocq/Lean/prelude keyword escaping with `w_` prefix) and `NameScope` collision disambiguation.
 
 ### Phase 4: Effect Contracts & Stateful Effects
 - Add a contract/specification annotation format (pre/post-conditions attached to `Effects` fields) emitted alongside the `Effects` record.
@@ -164,7 +166,7 @@ Key prototype limitations to keep in mind:
 
 ### Phase 5: 1-to-1 Soundness & Verification Infrastructure
 - [x] Automatic internal IR type-checker/self-validator ([src/check.rs](src/check.rs)) invoked at the end of `lift_wasm`.
-- [x] Three-way differential testing ([tests/differential.rs](tests/differential.rs)): compares real Wasm execution in V8 (`node`), the pure-Rust IR evaluator ([src/eval.rs](src/eval.rs)), and generated Rocq/Coq (`coqc` + `vm_compute`) across all four example modules.
+- [x] Three-way differential testing ([tests/differential.rs](tests/differential.rs)): compares real Wasm execution in V8 (`node`), the pure-Rust IR evaluator ([src/eval.rs](src/eval.rs)), and generated Rocq/Coq (`coqc` + `vm_compute`) across all six example `.wat` modules (`bank`, `bv_ops`, `traps_and_conv`, `control_flow`, `loops`, `phase3_types`).
 - [ ] Preserve source-span / debug-info mappings from `.wasm` (DWARF / custom sections) through the IR into comments/metadata in `.lean` and `.v` files.
 - [ ] Set up CI checks running `cargo test`, `cargo clippy`, `coqc`/`rocq`, `lean`, and differential tests automatically on every change.
 
@@ -178,6 +180,8 @@ cargo run -- examples/bv_ops.wat --target all -o target/out
 cargo run -- examples/traps_and_conv.wat --target all -o target/out
 cargo run -- examples/control_flow.wat --target all -o target/out
 cargo run -- examples/loops.wat --target all -o target/out
+cargo run -- examples/phase3_types.wat --target all -o target/out
+cargo run -- examples/domain.wit --target all -o target/out
 ```
 
 ### Phase 6: Real-World Language Frontends
@@ -189,8 +193,8 @@ cargo run -- examples/loops.wat --target all -o target/out
 
 - [_CoqProject](_CoqProject) — Rocq/Coq loadpath configuration (`-Q rocq ""`, `-Q target/out ""`)
 - [rocq/WasmBV.v](rocq/WasmBV.v) — self-contained fixed-width 32/64-bit bitvector prelude
-- [src/](src/) — Rust lifter, IR self-validator (`check.rs`), exact IR evaluator (`eval.rs`), typed IR, and S-expression / Lean 4 / Rocq emitters
+- [src/](src/) — Rust lifter (`lift.rs`), WIT parser (`wit.rs`), IR self-validator (`check.rs`), exact IR evaluator (`eval.rs`), typed IR (`ir.rs`), and S-expression / Lean 4 / Rocq emitters
 - [tests/](tests/) — integration tests (`transpile.rs`) and 3-way V8/IR/Rocq differential tests (`differential.rs`)
-- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, `control_flow_proof.v`, `loops.wat`, and `loops_proof.v`
+- [examples/](examples/) — `bank.wat`, `bank_proof.v`, `bv_ops.wat`, `bv_proof.v`, `traps_and_conv.wat`, `traps_and_conv_proof.v`, `control_flow.wat`, `control_flow_proof.v`, `loops.wat`, `loops_proof.v`, `phase3_types.wat`, `phase3_types_proof.v`, `domain.wit`, and `domain_proof.v`
 - [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification
 - [docs/SELF_VALIDATION.md](docs/SELF_VALIDATION.md) — self-validation tiers and self-hosting viability analysis

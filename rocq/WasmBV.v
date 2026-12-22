@@ -2,7 +2,7 @@
    Models Wasm i32 and i64 values with exact two's-complement wrapping semantics
    over modular integers in [0, 2^w) and explicit trap propagation via WasmRes. *)
 
-From Coq Require Import ZArith Bool Lia Eqdep_dec.
+From Coq Require Import ZArith Bool Lia Eqdep_dec List String.
 Open Scope Z_scope.
 
 Definition modulus (w : positive) : Z := 2 ^ (Z.pos w).
@@ -179,7 +179,18 @@ Inductive Trap : Type :=
   | TrapDivByZero
   | TrapIntOverflow
   | TrapUnreachable
-  | TrapOutOfFuel.
+  | TrapOutOfFuel
+  | TrapOutOfBounds
+  | TrapNullRef
+  | TrapCastFailure.
+
+(* Component Model (WIT) result type — distinct from the WasmRes trap monad. *)
+Inductive WitResult (A E : Type) : Type :=
+  | WitOk (v : A)
+  | WitErr (e : E).
+
+Arguments WitOk {A E} _.
+Arguments WitErr {A E} _.
 
 Inductive WasmRes (A : Type) : Type :=
   | Ok (v : A)
@@ -538,4 +549,113 @@ Proof.
        by (rewrite Hpow; ring).
   rewrite Z.mod_add by lia.
   apply bv_signed_mod_eq.
+Qed.
+
+(* WasmGC immutable arrays (backed by list A) *)
+Definition wasm_array_new {A : Type} (val : A) (len : WasmI32) : list A :=
+  repeat val (Z.to_nat (bv_unsigned len)).
+
+Definition wasm_array_len {A : Type} (arr : list A) : WasmI32 :=
+  i32_of_Z (Z.of_nat (List.length arr)).
+
+Definition wasm_array_get {A : Type} (arr : list A) (idx : WasmI32) : WasmRes A :=
+  if Z.ltb (bv_unsigned idx) (Z.of_nat (List.length arr)) then
+    match nth_error arr (Z.to_nat (bv_unsigned idx)) with
+    | Some v => Ok v
+    | None => Err TrapOutOfBounds
+    end
+  else
+    Err TrapOutOfBounds.
+
+(* Nullable WasmGC references (backed by option A) *)
+Definition wasm_is_null {A : Type} (x : option A) : WasmI32 :=
+  wasm_bool (match x with None => true | Some _ => false end).
+
+Definition wasm_unwrap_non_null {A : Type} (x : option A) : WasmRes A :=
+  match x with
+  | Some v => Ok v
+  | None => Err TrapNullRef
+  end.
+
+(* Array and nullable-ref lemmas *)
+Lemma wasm_array_get_in_bounds : forall {A : Type} (arr : list A) (idx : WasmI32) (v : A),
+  nth_error arr (Z.to_nat (bv_unsigned idx)) = Some v ->
+  wasm_array_get arr idx = Ok v.
+Proof.
+  intros A arr idx v H; unfold wasm_array_get.
+  assert (Hlt : (Z.to_nat (bv_unsigned idx) < List.length arr)%nat).
+  { apply nth_error_Some; rewrite H; discriminate. }
+  assert (Hzlt : Z.ltb (bv_unsigned idx) (Z.of_nat (List.length arr)) = true).
+  { apply Z.ltb_lt; pose proof (bv_unsigned_range idx); lia. }
+  rewrite Hzlt, H; reflexivity.
+Qed.
+
+Lemma wasm_array_get_oob : forall {A : Type} (arr : list A) (idx : WasmI32),
+  (List.length arr <= Z.to_nat (bv_unsigned idx))%nat ->
+  wasm_array_get arr idx = Err TrapOutOfBounds.
+Proof.
+  intros A arr idx H; unfold wasm_array_get.
+  assert (Hzge : Z.ltb (bv_unsigned idx) (Z.of_nat (List.length arr)) = false).
+  { apply Z.ltb_ge; pose proof (bv_unsigned_range idx); lia. }
+  rewrite Hzge; reflexivity.
+Qed.
+
+Lemma wasm_array_len_new : forall {A : Type} (val : A) (len : WasmI32),
+  wasm_array_len (wasm_array_new val len) = len.
+Proof.
+  intros A val len; apply bv_eq_iff.
+  unfold wasm_array_len, wasm_array_new, i32_of_Z.
+  rewrite repeat_length, Z2Nat.id.
+  - apply bv_unsigned_of_Z_in_range; exact (bv_unsigned_range len).
+  - pose proof (bv_unsigned_range len); lia.
+Qed.
+
+Lemma nth_error_repeat_aux : forall {A : Type} (val : A) (n k : nat),
+  (k < n)%nat ->
+  nth_error (repeat val n) k = Some val.
+Proof.
+  intros A val n.
+  induction n as [| n' IH]; intros k Hk.
+  - lia.
+  - destruct k as [| k']; simpl.
+    + reflexivity.
+    + apply IH; lia.
+Qed.
+
+Lemma wasm_array_get_new : forall {A : Type} (val : A) (len idx : WasmI32),
+  bv_unsigned idx < bv_unsigned len ->
+  wasm_array_get (wasm_array_new val len) idx = Ok val.
+Proof.
+  intros A val len idx Hlt; unfold wasm_array_get, wasm_array_new.
+  rewrite repeat_length, Z2Nat.id by (pose proof (bv_unsigned_range len); lia).
+  assert (Hzlt : Z.ltb (bv_unsigned idx) (bv_unsigned len) = true).
+  { apply Z.ltb_lt; exact Hlt. }
+  rewrite Hzlt.
+  assert (Hnat : (Z.to_nat (bv_unsigned idx) < Z.to_nat (bv_unsigned len))%nat).
+  { pose proof (bv_unsigned_range idx); pose proof (bv_unsigned_range len); lia. }
+  rewrite (nth_error_repeat_aux val _ _ Hnat).
+  reflexivity.
+Qed.
+
+Lemma bv_add_0_r : forall {w : positive} (a : bv w),
+  bv_add a (bv_of_Z w 0) = a.
+Proof.
+  intros w a; apply bv_eq_iff.
+  unfold bv_add.
+  rewrite (bv_unsigned_of_Z_in_range w 0) by (pose proof (modulus_pos w); lia).
+  rewrite Z.add_0_r.
+  apply bv_unsigned_of_Z_in_range.
+  exact (bv_unsigned_range a).
+Qed.
+
+Lemma wasm_unwrap_some : forall {A : Type} (v : A),
+  wasm_unwrap_non_null (Some v) = Ok v.
+Proof.
+  reflexivity.
+Qed.
+
+Lemma wasm_unwrap_none : forall {A : Type},
+  wasm_unwrap_non_null (@None A) = Err TrapNullRef.
+Proof.
+  reflexivity.
 Qed.
