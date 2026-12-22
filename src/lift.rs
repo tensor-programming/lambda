@@ -1,10 +1,15 @@
 //! WebAssembly (Core + WasmGC) to strongly-typed functional IR lifter.
 //!
 //! Strictly fail-closed: unsupported instructions (such as linear memory ops,
-//! mutable globals, loops, arbitrary branches, or indirect calls) return
-//! [`TranspileError::Unsupported`] rather than approximating semantics.
+//! mutable globals, loops, or indirect calls) return [`TranspileError::Unsupported`]
+//! rather than approximating semantics.
+//!
+//! Structured control flow (`block`, `if`/`else`, `br`, `br_if`, `br_table`, `return`)
+//! and live-out local mutations across branches are lowered via join-point
+//! continuation-passing style (`LetFun` / `CallCont`). Straight-line `if`/`else`
+//! blocks with no branches and no live-out local mutations stay in direct style.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use wasmparser::{
     BinaryReader, BlockType, CompositeInnerType, FieldType, Name, NameSectionReader, Operator,
@@ -162,12 +167,18 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
                     let export = export?;
                     if matches!(export.kind, wasmparser::ExternalKind::Func) {
                         let entry = ctx.all_funcs.get_mut(export.index as usize).ok_or_else(
-                            || TranspileError::InvalidIr(format!("unknown export func {}", export.index)),
+                            || {
+                                TranspileError::InvalidIr(format!(
+                                    "unknown export func {}",
+                                    export.index
+                                ))
+                            },
                         )?;
                         if !ctx.names.functions.contains_key(&export.index) {
                             entry.name = export.name.to_string();
                         }
-                        ctx.exports.push((export.name.to_string(), entry.name.clone()));
+                        ctx.exports
+                            .push((export.name.to_string(), entry.name.clone()));
                     }
                 }
             }
@@ -190,9 +201,6 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
         }
     }
 
-    // Wait: struct fields may reference later types inside the same rec group or forward references.
-    // Our first pass converts `Type(idx)` refs using `ctx.names.types` directly in `lift_val_type`.
-
     if code_bodies.len() != ctx.local_func_indices.len() {
         return Err(TranspileError::InvalidIr(
             "code section count does not match function section count".to_string(),
@@ -200,7 +208,10 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
     }
 
     let mut functions = Vec::with_capacity(code_bodies.len());
-    for (body, func_idx) in code_bodies.into_iter().zip(ctx.local_func_indices.iter().copied()) {
+    for (body, func_idx) in code_bodies
+        .into_iter()
+        .zip(ctx.local_func_indices.iter().copied())
+    {
         let func = lift_function(func_idx, body, &ctx)?;
         functions.push(func);
     }
@@ -414,32 +425,262 @@ fn lift_field_type(field: &FieldType, ctx: &ModuleContext) -> Result<Ty, Transpi
     }
 }
 
-struct BlockFrame {
-    kind: FrameKind,
-    result_ty: Ty,
+// ---------------------------------------------------------------------------
+// Pass 1: Parse flat Wasm operators into a structured statement tree.
+// ---------------------------------------------------------------------------
+
+enum Stmt<'a> {
+    Op(Operator<'a>),
+    BrTable {
+        targets: Vec<u32>,
+        default: u32,
+    },
+    Block {
+        result_ty: Ty,
+        body: Vec<Stmt<'a>>,
+    },
+    If {
+        result_ty: Ty,
+        then_body: Vec<Stmt<'a>>,
+        else_body: Vec<Stmt<'a>>,
+    },
+}
+
+enum OpenBlock<'a> {
+    Func {
+        stmts: Vec<Stmt<'a>>,
+    },
+    Block {
+        result_ty: Ty,
+        stmts: Vec<Stmt<'a>>,
+    },
+    If {
+        result_ty: Ty,
+        then_stmts: Vec<Stmt<'a>>,
+        else_stmts: Option<Vec<Stmt<'a>>>,
+    },
+}
+
+impl<'a> OpenBlock<'a> {
+    fn current_stmts_mut(&mut self) -> &mut Vec<Stmt<'a>> {
+        match self {
+            Self::Func { stmts } | Self::Block { stmts, .. } => stmts,
+            Self::If {
+                then_stmts,
+                else_stmts: None,
+                ..
+            } => then_stmts,
+            Self::If {
+                else_stmts: Some(stmts),
+                ..
+            } => stmts,
+        }
+    }
+}
+
+fn parse_stmts<'a>(
+    body: &wasmparser::FunctionBody<'a>,
+    ctx: &ModuleContext,
+) -> Result<Vec<Stmt<'a>>, TranspileError> {
+    let mut stack = vec![OpenBlock::Func { stmts: Vec::new() }];
+    let mut ops = body.get_operators_reader()?;
+
+    while !ops.eof() {
+        let op = ops.read()?;
+        match op {
+            Operator::Block { blockty } => {
+                let result_ty = lift_block_type(blockty, ctx)?;
+                stack.push(OpenBlock::Block {
+                    result_ty,
+                    stmts: Vec::new(),
+                });
+            }
+            Operator::If { blockty } => {
+                let result_ty = lift_block_type(blockty, ctx)?;
+                stack.push(OpenBlock::If {
+                    result_ty,
+                    then_stmts: Vec::new(),
+                    else_stmts: None,
+                });
+            }
+            Operator::Loop { .. } => {
+                return Err(TranspileError::Unsupported {
+                    feature: "loop",
+                    detail: "loop instruction is not yet supported".to_string(),
+                });
+            }
+            Operator::Else => match stack.last_mut() {
+                Some(OpenBlock::If { else_stmts, .. }) if else_stmts.is_none() => {
+                    *else_stmts = Some(Vec::new());
+                }
+                _ => {
+                    return Err(TranspileError::InvalidIr(
+                        "unexpected else outside if block".to_string(),
+                    ));
+                }
+            },
+            Operator::End => {
+                let closed = stack
+                    .pop()
+                    .ok_or_else(|| TranspileError::InvalidIr("unmatched end".to_string()))?;
+                match closed {
+                    OpenBlock::Func { stmts } => return Ok(stmts),
+                    OpenBlock::Block { result_ty, stmts } => {
+                        let parent = stack.last_mut().ok_or_else(|| {
+                            TranspileError::InvalidIr("empty block stack".to_string())
+                        })?;
+                        parent.current_stmts_mut().push(Stmt::Block {
+                            result_ty,
+                            body: stmts,
+                        });
+                    }
+                    OpenBlock::If {
+                        result_ty,
+                        then_stmts,
+                        else_stmts,
+                    } => {
+                        let parent = stack.last_mut().ok_or_else(|| {
+                            TranspileError::InvalidIr("empty block stack".to_string())
+                        })?;
+                        parent.current_stmts_mut().push(Stmt::If {
+                            result_ty,
+                            then_body: then_stmts,
+                            else_body: else_stmts.unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+            Operator::BrTable { targets } => {
+                let mut case_depths = Vec::new();
+                for t in targets.targets() {
+                    case_depths.push(t?);
+                }
+                let default = targets.default();
+                let parent = stack
+                    .last_mut()
+                    .ok_or_else(|| TranspileError::InvalidIr("empty block stack".to_string()))?;
+                parent.current_stmts_mut().push(Stmt::BrTable {
+                    targets: case_depths,
+                    default,
+                });
+            }
+            other => {
+                let parent = stack
+                    .last_mut()
+                    .ok_or_else(|| TranspileError::InvalidIr("empty block stack".to_string()))?;
+                parent.current_stmts_mut().push(Stmt::Op(other));
+            }
+        }
+    }
+
+    Err(TranspileError::InvalidIr(
+        "unexpected end of function body".to_string(),
+    ))
+}
+
+fn stmts_have_branch(stmts: &[Stmt<'_>]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::BrTable { .. } => return true,
+            Stmt::Op(Operator::Br { .. } | Operator::BrIf { .. } | Operator::Return) => {
+                return true;
+            }
+            Stmt::Op(_) => {}
+            Stmt::Block { body, .. } => {
+                if stmts_have_branch(body) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_branch(then_body) || stmts_have_branch(else_body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_local_writes(stmts: &[Stmt<'_>], out: &mut BTreeSet<u32>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op(
+                Operator::LocalSet { local_index } | Operator::LocalTee { local_index },
+            ) => {
+                out.insert(*local_index);
+            }
+            Stmt::Op(_) | Stmt::BrTable { .. } => {}
+            Stmt::Block { body, .. } => collect_local_writes(body, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_local_writes(then_body, out);
+                collect_local_writes(else_body, out);
+            }
+        }
+    }
+}
+
+fn collect_local_reads(stmts: &[Stmt<'_>], out: &mut HashSet<u32>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op(Operator::LocalGet { local_index }) => {
+                out.insert(*local_index);
+            }
+            Stmt::Op(_) | Stmt::BrTable { .. } => {}
+            Stmt::Block { body, .. } => collect_local_reads(body, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_local_reads(then_body, out);
+                collect_local_reads(else_body, out);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Recursive join-point CPS lifter over structured statements.
+// ---------------------------------------------------------------------------
+
+struct ContinuationSetup {
+    name: String,
+    params: Vec<(String, Ty)>,
+    rest_state: LiftState,
+}
+
+#[derive(Clone)]
+struct LiftState {
     stack: Vec<(Expr, Ty)>,
-    bindings: Vec<(String, Ty, Expr)>,
     locals: Vec<(Expr, Ty)>,
-    local_writes: HashSet<u32>,
-    /// Locals mutated inside a child `if`/`else` branch that have not been overwritten
-    /// in this frame yet. Reading one returns `Unsupported` (fail-closed).
-    poisoned_locals: HashSet<u32>,
-    /// Whether an `unreachable` instruction was reached in the current branch.
-    unreachable: bool,
-    /// Nesting depth of dead structured blocks skipped after `unreachable`.
-    dead_depth: usize,
 }
 
-enum FrameKind {
-    Func,
-    If(Box<IfFrame>),
+#[derive(Clone)]
+enum BranchTarget {
+    Return {
+        result_ty: Ty,
+    },
+    Cont {
+        name: String,
+        result_ty: Ty,
+        mutated_locals: Vec<u32>,
+    },
 }
 
-struct IfFrame {
-    cond: Expr,
-    pre_locals: Vec<(Expr, Ty)>,
-    then_expr: Option<Expr>,
-    then_writes: HashSet<u32>,
+impl BranchTarget {
+    fn result_ty(&self) -> &Ty {
+        match self {
+            Self::Return { result_ty } | Self::Cont { result_ty, .. } => result_ty,
+        }
+    }
 }
 
 fn is_trivial(expr: &Expr) -> bool {
@@ -493,265 +734,684 @@ fn lift_function(
                 width: IntWidth::I64,
                 value: 0,
             },
-            Ty::Bool | Ty::Unit => Expr::Unit,
-            Ty::Struct(_) => Expr::Unit,
+            Ty::Bool | Ty::Unit | Ty::Struct(_) => Expr::Unit,
         };
         for _ in 0..count {
             locals.push((default.clone(), ty.clone()));
         }
     }
 
-    let mut frames = vec![BlockFrame {
-        kind: FrameKind::Func,
-        result_ty: entry.sig.result.clone(),
-        stack: Vec::new(),
-        bindings: Vec::new(),
-        locals,
-        local_writes: HashSet::new(),
-        poisoned_locals: HashSet::new(),
-        unreachable: false,
-        dead_depth: 0,
-    }];
-    let mut fresh_counter: usize = 0;
-    let mut uses_effects = false;
-    let mut can_trap = false;
-
-    let mut next_fresh = |prefix: &str| {
-        let id = fresh_counter;
-        fresh_counter += 1;
-        format!("{prefix}_{id}")
+    let stmts = parse_stmts(&body, ctx)?;
+    let mut lifter = FuncLifter {
+        func_idx,
+        func_ret_ty: entry.sig.result.clone(),
+        ctx,
+        fresh_counter: 0,
+        uses_effects: false,
+        can_trap: false,
     };
 
-    let mut ops = body.get_operators_reader()?;
-    while !ops.eof() {
-        let op = ops.read()?;
-        // Skip unreachable dead code while keeping structured block/if/else/end balanced.
-        if current_frame_mut(&mut frames)?.unreachable {
-            let frame = current_frame_mut(&mut frames)?;
-            match op {
-                Operator::If { .. } | Operator::Block { .. } | Operator::Loop { .. } => {
-                    frame.dead_depth += 1;
-                    continue;
-                }
-                Operator::Else if frame.dead_depth == 0 => {
-                    // Fall through to normal Else handling below.
-                }
-                Operator::End if frame.dead_depth > 0 => {
-                    frame.dead_depth -= 1;
-                    continue;
-                }
-                Operator::End => {
-                    // Fall through to normal End handling below.
-                }
-                _ => continue,
+    let init_state = LiftState {
+        stack: Vec::new(),
+        locals,
+    };
+    let targets = vec![BranchTarget::Return {
+        result_ty: entry.sig.result.clone(),
+    }];
+    let outer_reads = HashSet::new();
+    let body_expr = lifter.lift_stmts(&stmts, init_state, &targets, &outer_reads)?;
+
+    Ok(FuncDef {
+        name: entry.name.clone(),
+        params,
+        result: entry.sig.result.clone(),
+        uses_effects: lifter.uses_effects,
+        can_trap: lifter.can_trap,
+        body: body_expr,
+    })
+}
+
+struct FuncLifter<'a> {
+    func_idx: u32,
+    func_ret_ty: Ty,
+    ctx: &'a ModuleContext,
+    fresh_counter: usize,
+    uses_effects: bool,
+    can_trap: bool,
+}
+
+impl FuncLifter<'_> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.fresh_counter;
+        self.fresh_counter += 1;
+        format!("{prefix}_{id}")
+    }
+
+    fn local_base_name(&self, local_index: u32) -> String {
+        self.ctx
+            .names
+            .locals
+            .get(&(self.func_idx, local_index))
+            .cloned()
+            .unwrap_or_else(|| format!("l{local_index}"))
+    }
+
+    fn bind_if_nontrivial(
+        &mut self,
+        expr: Expr,
+        ty: Ty,
+        prefix: &str,
+        binds: &mut Vec<(String, Ty, Expr)>,
+    ) -> Expr {
+        if is_trivial(&expr) {
+            expr
+        } else {
+            let name = self.fresh(prefix);
+            binds.push((name.clone(), ty, expr));
+            Expr::Var(name)
+        }
+    }
+
+    fn bind_stack_nontrivial(
+        &mut self,
+        stack: &mut [(Expr, Ty)],
+        binds: &mut Vec<(String, Ty, Expr)>,
+    ) {
+        for (expr, ty) in stack.iter_mut() {
+            if !is_trivial(expr) {
+                let name = self.fresh("_s");
+                let old = std::mem::replace(expr, Expr::Var(name.clone()));
+                binds.push((name, ty.clone(), old));
             }
         }
+    }
+
+    fn resolve_target(
+        targets: &[BranchTarget],
+        relative_depth: u32,
+    ) -> Result<&BranchTarget, TranspileError> {
+        let idx = targets
+            .len()
+            .checked_sub(1)
+            .and_then(|top| top.checked_sub(relative_depth as usize))
+            .ok_or_else(|| {
+                TranspileError::InvalidIr(format!(
+                    "branch depth {relative_depth} exceeds target stack ({})",
+                    targets.len()
+                ))
+            })?;
+        Ok(&targets[idx])
+    }
+
+    fn emit_jump(target: &BranchTarget, value: Option<Expr>, locals: &[(Expr, Ty)]) -> Expr {
+        match target {
+            BranchTarget::Return { result_ty } => {
+                if matches!(result_ty, Ty::Unit) {
+                    Expr::Unit
+                } else {
+                    value.unwrap_or(Expr::Unit)
+                }
+            }
+            BranchTarget::Cont {
+                name,
+                result_ty,
+                mutated_locals,
+            } => {
+                let mut args = Vec::new();
+                if !matches!(result_ty, Ty::Unit)
+                    && let Some(v) = value
+                {
+                    args.push(v);
+                }
+                for &l_idx in mutated_locals {
+                    if let Some((expr, _)) = locals.get(l_idx as usize) {
+                        args.push(expr.clone());
+                    }
+                }
+                if args.is_empty() {
+                    args.push(Expr::Unit);
+                }
+                Expr::CallCont {
+                    cont: name.clone(),
+                    args,
+                }
+            }
+        }
+    }
+
+    fn lift_stmts(
+        &mut self,
+        stmts: &[Stmt<'_>],
+        mut state: LiftState,
+        targets: &[BranchTarget],
+        outer_reads: &HashSet<u32>,
+    ) -> Result<Expr, TranspileError> {
+        let mut binds: Vec<(String, Ty, Expr)> = Vec::new();
+        let mut idx = 0;
+
+        while idx < stmts.len() {
+            let stmt = &stmts[idx];
+            let rest = &stmts[idx + 1..];
+
+            match stmt {
+                Stmt::Block { result_ty, body } => {
+                    let expr = self.lift_block(result_ty, body, rest, state, targets, outer_reads)?;
+                    return Ok(fold_bindings(binds, expr));
+                }
+                Stmt::If {
+                    result_ty,
+                    then_body,
+                    else_body,
+                } => {
+                    let (cond, _) = pop_val(&mut state.stack)?;
+
+                    // Check whether we can stay in clean direct style (no branches, no live-out mutations).
+                    let mut live_reads = outer_reads.clone();
+                    collect_local_reads(rest, &mut live_reads);
+                    let mut writes = BTreeSet::new();
+                    collect_local_writes(then_body, &mut writes);
+                    collect_local_writes(else_body, &mut writes);
+                    let mutates_live = writes.iter().any(|l| live_reads.contains(l));
+
+                    if !stmts_have_branch(then_body)
+                        && !stmts_have_branch(else_body)
+                        && !mutates_live
+                    {
+                        let then_expr = self.lift_direct_branch(then_body, result_ty, &state.locals)?;
+                        let else_expr = self.lift_direct_branch(else_body, result_ty, &state.locals)?;
+                        let if_expr = Expr::If {
+                            cond: Box::new(cond),
+                            then_branch: Box::new(then_expr),
+                            else_branch: Box::new(else_expr),
+                            result_ty: result_ty.clone(),
+                        };
+                        if !matches!(result_ty, Ty::Unit) {
+                            state.stack.push((if_expr, result_ty.clone()));
+                        }
+                        idx += 1;
+                        continue;
+                    }
+
+                    // CPS join-point path for branching or live-out local-mutating `if`.
+                    let expr = self.lift_if_cps(
+                        cond,
+                        result_ty,
+                        then_body,
+                        else_body,
+                        rest,
+                        state,
+                        targets,
+                        outer_reads,
+                        writes,
+                        &live_reads,
+                        &mut binds,
+                    )?;
+                    return Ok(fold_bindings(binds, expr));
+                }
+                Stmt::BrTable {
+                    targets: case_depths,
+                    default,
+                } => {
+                    let (scrutinee, scrutinee_ty) = pop_val(&mut state.stack)?;
+                    let default_target = Self::resolve_target(targets, *default)?;
+                    let branch_val = if matches!(default_target.result_ty(), Ty::Unit) {
+                        None
+                    } else {
+                        let (v, vty) = pop_val(&mut state.stack)?;
+                        let v_bound = self.bind_if_nontrivial(v, vty, "_bv", &mut binds);
+                        Some(v_bound)
+                    };
+                    let mut cases = Vec::with_capacity(case_depths.len());
+                    for &d in case_depths {
+                        let t = Self::resolve_target(targets, d)?;
+                        cases.push(Self::emit_jump(t, branch_val.clone(), &state.locals));
+                    }
+                    let default_expr =
+                        Self::emit_jump(default_target, branch_val, &state.locals);
+                    let expr = if cases.is_empty() {
+                        if !is_trivial(&scrutinee) {
+                            let drop_name = self.fresh("_drop");
+                            binds.push((drop_name, scrutinee_ty, scrutinee));
+                        }
+                        default_expr
+                    } else {
+                        Expr::Switch {
+                            scrutinee: Box::new(scrutinee),
+                            cases,
+                            default: Box::new(default_expr),
+                            result_ty: self.func_ret_ty.clone(),
+                        }
+                    };
+                    return Ok(fold_bindings(binds, expr));
+                }
+                Stmt::Op(op) => match op {
+                    Operator::Unreachable => {
+                        self.can_trap = true;
+                        return Ok(fold_bindings(
+                            binds,
+                            Expr::Trap {
+                                kind: TrapKind::Unreachable,
+                                ty: self.func_ret_ty.clone(),
+                            },
+                        ));
+                    }
+                    Operator::Return => {
+                        let ret_target = &targets[0];
+                        let val = if matches!(ret_target.result_ty(), Ty::Unit) {
+                            None
+                        } else {
+                            Some(pop_val(&mut state.stack)?.0)
+                        };
+                        return Ok(fold_bindings(
+                            binds,
+                            Self::emit_jump(ret_target, val, &state.locals),
+                        ));
+                    }
+                    Operator::Br { relative_depth } => {
+                        let target = Self::resolve_target(targets, *relative_depth)?;
+                        let val = if matches!(target.result_ty(), Ty::Unit) {
+                            None
+                        } else {
+                            Some(pop_val(&mut state.stack)?.0)
+                        };
+                        return Ok(fold_bindings(
+                            binds,
+                            Self::emit_jump(target, val, &state.locals),
+                        ));
+                    }
+                    Operator::BrIf { relative_depth } => {
+                        let (cond, _) = pop_val(&mut state.stack)?;
+                        let target = Self::resolve_target(targets, *relative_depth)?;
+                        let branch_val = if matches!(target.result_ty(), Ty::Unit) {
+                            None
+                        } else {
+                            let (v, vty) = pop_val(&mut state.stack)?;
+                            let v_bound = self.bind_if_nontrivial(v, vty.clone(), "_bv", &mut binds);
+                            state.stack.push((v_bound.clone(), vty));
+                            Some(v_bound)
+                        };
+                        let then_expr = Self::emit_jump(target, branch_val, &state.locals);
+                        let else_expr = self.lift_stmts(rest, state, targets, outer_reads)?;
+                        let if_expr = Expr::If {
+                            cond: Box::new(cond),
+                            then_branch: Box::new(then_expr),
+                            else_branch: Box::new(else_expr),
+                            result_ty: self.func_ret_ty.clone(),
+                        };
+                        return Ok(fold_bindings(binds, if_expr));
+                    }
+                    other => {
+                        self.step_simple_op(other, &mut state, &mut binds)?;
+                    }
+                },
+            }
+
+            idx += 1;
+        }
+
+        // Implicit fallthrough at end of slice jumps to the innermost enclosing target.
+        let target = targets
+            .last()
+            .ok_or_else(|| TranspileError::InvalidIr("empty target stack".to_string()))?;
+        let val = if matches!(target.result_ty(), Ty::Unit) {
+            None
+        } else {
+            Some(pop_val(&mut state.stack)?.0)
+        };
+        Ok(fold_bindings(
+            binds,
+            Self::emit_jump(target, val, &state.locals),
+        ))
+    }
+
+    fn lift_direct_branch(
+        &mut self,
+        stmts: &[Stmt<'_>],
+        result_ty: &Ty,
+        locals: &[(Expr, Ty)],
+    ) -> Result<Expr, TranspileError> {
+        let state = LiftState {
+            stack: Vec::new(),
+            locals: locals.to_vec(),
+        };
+        let targets = vec![BranchTarget::Return {
+            result_ty: result_ty.clone(),
+        }];
+        let saved_ret_ty = std::mem::replace(&mut self.func_ret_ty, result_ty.clone());
+        let outer_reads = HashSet::new();
+        let res = self.lift_stmts(stmts, state, &targets, &outer_reads);
+        self.func_ret_ty = saved_ret_ty;
+        res
+    }
+
+    fn lift_block(
+        &mut self,
+        result_ty: &Ty,
+        body: &[Stmt<'_>],
+        rest: &[Stmt<'_>],
+        mut state: LiftState,
+        targets: &[BranchTarget],
+        outer_reads: &HashSet<u32>,
+    ) -> Result<Expr, TranspileError> {
+        let mut pre_binds = Vec::new();
+        self.bind_stack_nontrivial(&mut state.stack, &mut pre_binds);
+
+        let mut live_reads = outer_reads.clone();
+        collect_local_reads(rest, &mut live_reads);
+        let mut writes = BTreeSet::new();
+        collect_local_writes(body, &mut writes);
+        let live_mutated: Vec<u32> = writes
+            .into_iter()
+            .filter(|l| live_reads.contains(l))
+            .collect();
+
+        // Tail-position optimization: alias parent target directly when nothing follows.
+        if rest.is_empty()
+            && state.stack.is_empty()
+            && live_mutated.is_empty()
+            && targets.last().is_some_and(|t| t.result_ty() == result_ty)
+        {
+            let inner_state = LiftState {
+                stack: Vec::new(),
+                locals: state.locals,
+            };
+            let mut inner_targets = targets.to_vec();
+            let parent = targets.last().cloned().unwrap();
+            inner_targets.push(parent);
+            let expr = self.lift_stmts(body, inner_state, &inner_targets, &live_reads)?;
+            return Ok(fold_bindings(pre_binds, expr));
+        }
+
+        let cont = self.make_continuation(result_ty, &live_mutated, &state)?;
+        let cont_body = self.lift_stmts(rest, cont.rest_state, targets, outer_reads)?;
+
+        let mut inner_targets = targets.to_vec();
+        inner_targets.push(BranchTarget::Cont {
+            name: cont.name.clone(),
+            result_ty: result_ty.clone(),
+            mutated_locals: live_mutated,
+        });
+        let inner_state = LiftState {
+            stack: Vec::new(),
+            locals: state.locals,
+        };
+        let lifted_body = self.lift_stmts(body, inner_state, &inner_targets, &live_reads)?;
+
+        let expr = finalize_cont(
+            cont.name,
+            cont.params,
+            self.func_ret_ty.clone(),
+            cont_body,
+            lifted_body,
+        );
+        Ok(fold_bindings(pre_binds, expr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lift_if_cps(
+        &mut self,
+        cond: Expr,
+        result_ty: &Ty,
+        then_body: &[Stmt<'_>],
+        else_body: &[Stmt<'_>],
+        rest: &[Stmt<'_>],
+        mut state: LiftState,
+        targets: &[BranchTarget],
+        outer_reads: &HashSet<u32>,
+        writes: BTreeSet<u32>,
+        live_reads: &HashSet<u32>,
+        pre_binds: &mut Vec<(String, Ty, Expr)>,
+    ) -> Result<Expr, TranspileError> {
+        self.bind_stack_nontrivial(&mut state.stack, pre_binds);
+
+        let live_mutated: Vec<u32> = writes
+            .into_iter()
+            .filter(|l| live_reads.contains(l))
+            .collect();
+
+        let cont = self.make_continuation(result_ty, &live_mutated, &state)?;
+        let cont_body = self.lift_stmts(rest, cont.rest_state, targets, outer_reads)?;
+
+        let mut inner_targets = targets.to_vec();
+        inner_targets.push(BranchTarget::Cont {
+            name: cont.name.clone(),
+            result_ty: result_ty.clone(),
+            mutated_locals: live_mutated,
+        });
+        let then_state = LiftState {
+            stack: Vec::new(),
+            locals: state.locals.clone(),
+        };
+        let else_state = LiftState {
+            stack: Vec::new(),
+            locals: state.locals,
+        };
+        let then_expr = self.lift_stmts(then_body, then_state, &inner_targets, live_reads)?;
+        let else_expr = self.lift_stmts(else_body, else_state, &inner_targets, live_reads)?;
+
+        let if_expr = Expr::If {
+            cond: Box::new(cond),
+            then_branch: Box::new(then_expr),
+            else_branch: Box::new(else_expr),
+            result_ty: self.func_ret_ty.clone(),
+        };
+        Ok(finalize_cont(
+            cont.name,
+            cont.params,
+            self.func_ret_ty.clone(),
+            cont_body,
+            if_expr,
+        ))
+    }
+
+    fn make_continuation(
+        &mut self,
+        result_ty: &Ty,
+        live_mutated: &[u32],
+        state: &LiftState,
+    ) -> Result<ContinuationSetup, TranspileError> {
+        let k_name = self.fresh("k");
+        let mut k_params = Vec::new();
+        let mut rest_stack = state.stack.clone();
+        let mut rest_locals = state.locals.clone();
+
+        if !matches!(result_ty, Ty::Unit) {
+            let r_name = self.fresh("_r");
+            k_params.push((r_name.clone(), result_ty.clone()));
+            rest_stack.push((Expr::Var(r_name), result_ty.clone()));
+        }
+        for &l_idx in live_mutated {
+            let (_, lty) = state
+                .locals
+                .get(l_idx as usize)
+                .cloned()
+                .ok_or_else(|| TranspileError::InvalidIr(format!("unknown local {l_idx}")))?;
+            let base = self.local_base_name(l_idx);
+            let m_name = self.fresh(&base);
+            k_params.push((m_name.clone(), lty.clone()));
+            rest_locals[l_idx as usize] = (Expr::Var(m_name), lty);
+        }
+        if k_params.is_empty() {
+            k_params.push(("_u".to_string(), Ty::Unit));
+        }
+
+        Ok(ContinuationSetup {
+            name: k_name,
+            params: k_params,
+            rest_state: LiftState {
+                stack: rest_stack,
+                locals: rest_locals,
+            },
+        })
+    }
+
+    fn step_simple_op(
+        &mut self,
+        op: &Operator<'_>,
+        state: &mut LiftState,
+        binds: &mut Vec<(String, Ty, Expr)>,
+    ) -> Result<(), TranspileError> {
         match op {
             Operator::Nop => {}
-            Operator::Unreachable => {
-                can_trap = true;
-                let frame = current_frame_mut(&mut frames)?;
-                frame.unreachable = true;
-                frame.dead_depth = 0;
-            }
             Operator::Drop => {
-                let frame = current_frame_mut(&mut frames)?;
-                let (expr, ty) = pop_stack(frame)?;
+                let (expr, ty) = pop_val(&mut state.stack)?;
                 if let Expr::Var(ref name) = expr {
-                    if let Some(last) = frame.bindings.last_mut()
+                    if let Some(last) = binds.last_mut()
                         && last.0 == *name
                         && !last.0.starts_with('_')
                     {
                         last.0 = format!("_{name}");
                     }
                 } else if !is_trivial(&expr) {
-                    let name = next_fresh("_drop");
-                    frame.bindings.push((name, ty, expr));
+                    let name = self.fresh("_drop");
+                    binds.push((name, ty, expr));
                 }
             }
             Operator::LocalGet { local_index } => {
-                let frame = current_frame_mut(&mut frames)?;
-                if frame.poisoned_locals.contains(&local_index) {
-                    return Err(TranspileError::Unsupported {
-                        feature: "branch-local-mutation",
-                        detail: format!(
-                            "local {local_index} was mutated inside an if/else branch and read afterwards"
-                        ),
-                    });
-                }
-                let val = frame
+                let val = state
                     .locals
-                    .get(local_index as usize)
+                    .get(*local_index as usize)
                     .cloned()
-                    .ok_or_else(|| TranspileError::InvalidIr(format!("unknown local {local_index}")))?;
-                frame.stack.push(val);
+                    .ok_or_else(|| {
+                        TranspileError::InvalidIr(format!("unknown local {local_index}"))
+                    })?;
+                state.stack.push(val);
             }
             Operator::LocalSet { local_index } => {
-                let frame = current_frame_mut(&mut frames)?;
-                let (expr, ty) = pop_stack(frame)?;
-                let bound = if is_trivial(&expr) {
-                    expr
-                } else {
-                    let base = ctx
-                        .names
-                        .locals
-                        .get(&(func_idx, local_index))
-                        .cloned()
-                        .unwrap_or_else(|| format!("l{local_index}"));
-                    let name = next_fresh(&base);
-                    frame.bindings.push((name.clone(), ty.clone(), expr));
-                    Expr::Var(name)
-                };
-                if let Some(slot) = frame.locals.get_mut(local_index as usize) {
-                    *slot = (bound, ty);
-                } else {
-                    return Err(TranspileError::InvalidIr(format!("unknown local {local_index}")));
-                }
-                frame.local_writes.insert(local_index);
-                frame.poisoned_locals.remove(&local_index);
+                let (expr, ty) = pop_val(&mut state.stack)?;
+                let base = self.local_base_name(*local_index);
+                let bound = self.bind_if_nontrivial(expr, ty.clone(), &base, binds);
+                let slot = state.locals.get_mut(*local_index as usize).ok_or_else(|| {
+                    TranspileError::InvalidIr(format!("unknown local {local_index}"))
+                })?;
+                *slot = (bound, ty);
             }
             Operator::LocalTee { local_index } => {
-                let frame = current_frame_mut(&mut frames)?;
-                let (expr, ty) = pop_stack(frame)?;
-                let bound = if is_trivial(&expr) {
-                    expr
-                } else {
-                    let base = ctx
-                        .names
-                        .locals
-                        .get(&(func_idx, local_index))
-                        .cloned()
-                        .unwrap_or_else(|| format!("l{local_index}"));
-                    let name = next_fresh(&base);
-                    frame.bindings.push((name.clone(), ty.clone(), expr));
-                    Expr::Var(name)
-                };
-                if let Some(slot) = frame.locals.get_mut(local_index as usize) {
-                    *slot = (bound.clone(), ty.clone());
-                } else {
-                    return Err(TranspileError::InvalidIr(format!("unknown local {local_index}")));
-                }
-                frame.local_writes.insert(local_index);
-                frame.poisoned_locals.remove(&local_index);
-                frame.stack.push((bound, ty));
+                let (expr, ty) = pop_val(&mut state.stack)?;
+                let base = self.local_base_name(*local_index);
+                let bound = self.bind_if_nontrivial(expr, ty.clone(), &base, binds);
+                let slot = state.locals.get_mut(*local_index as usize).ok_or_else(|| {
+                    TranspileError::InvalidIr(format!("unknown local {local_index}"))
+                })?;
+                *slot = (bound.clone(), ty.clone());
+                state.stack.push((bound, ty));
             }
             Operator::I32Const { value } => {
-                current_frame_mut(&mut frames)?.stack.push((
+                state.stack.push((
                     Expr::IntLit {
                         width: IntWidth::I32,
-                        value: i64::from(value),
+                        value: i64::from(*value),
                     },
                     Ty::I32,
                 ));
             }
             Operator::I64Const { value } => {
-                current_frame_mut(&mut frames)?.stack.push((
+                state.stack.push((
                     Expr::IntLit {
                         width: IntWidth::I64,
-                        value,
+                        value: *value,
                     },
                     Ty::I64,
                 ));
             }
-            Operator::I32Add => push_binop(&mut frames, BinOp::Add, IntWidth::I32)?,
-            Operator::I32Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I32)?,
-            Operator::I32Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I32)?,
+            Operator::I32Add => push_binop(&mut state.stack, BinOp::Add, IntWidth::I32)?,
+            Operator::I32Sub => push_binop(&mut state.stack, BinOp::Sub, IntWidth::I32)?,
+            Operator::I32Mul => push_binop(&mut state.stack, BinOp::Mul, IntWidth::I32)?,
             Operator::I32DivS => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::DivS, IntWidth::I32)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::DivS, IntWidth::I32)?;
             }
             Operator::I32DivU => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::DivU, IntWidth::I32)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::DivU, IntWidth::I32)?;
             }
             Operator::I32RemS => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::RemS, IntWidth::I32)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::RemS, IntWidth::I32)?;
             }
             Operator::I32RemU => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::RemU, IntWidth::I32)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::RemU, IntWidth::I32)?;
             }
-            Operator::I32And => push_binop(&mut frames, BinOp::And, IntWidth::I32)?,
-            Operator::I32Or => push_binop(&mut frames, BinOp::Or, IntWidth::I32)?,
-            Operator::I32Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I32)?,
-            Operator::I32Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I32)?,
-            Operator::I32ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I32)?,
-            Operator::I32ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I32)?,
-            Operator::I32Rotl => push_binop(&mut frames, BinOp::Rotl, IntWidth::I32)?,
-            Operator::I32Rotr => push_binop(&mut frames, BinOp::Rotr, IntWidth::I32)?,
-            Operator::I32Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I32)?,
-            Operator::I32Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I32)?,
-            Operator::I32LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I32)?,
-            Operator::I32LeS => push_binop(&mut frames, BinOp::LeS, IntWidth::I32)?,
-            Operator::I32GtS => push_binop(&mut frames, BinOp::GtS, IntWidth::I32)?,
-            Operator::I32GeS => push_binop(&mut frames, BinOp::GeS, IntWidth::I32)?,
-            Operator::I32LtU => push_binop(&mut frames, BinOp::LtU, IntWidth::I32)?,
-            Operator::I32LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I32)?,
-            Operator::I32GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I32)?,
-            Operator::I32GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I32)?,
-            Operator::I32Eqz => push_unop(&mut frames, UnOp::Eqz(IntWidth::I32))?,
-            Operator::I32Clz => push_unop(&mut frames, UnOp::Clz(IntWidth::I32))?,
-            Operator::I32Ctz => push_unop(&mut frames, UnOp::Ctz(IntWidth::I32))?,
-            Operator::I32Popcnt => push_unop(&mut frames, UnOp::Popcnt(IntWidth::I32))?,
+            Operator::I32And => push_binop(&mut state.stack, BinOp::And, IntWidth::I32)?,
+            Operator::I32Or => push_binop(&mut state.stack, BinOp::Or, IntWidth::I32)?,
+            Operator::I32Xor => push_binop(&mut state.stack, BinOp::Xor, IntWidth::I32)?,
+            Operator::I32Shl => push_binop(&mut state.stack, BinOp::Shl, IntWidth::I32)?,
+            Operator::I32ShrS => push_binop(&mut state.stack, BinOp::ShrS, IntWidth::I32)?,
+            Operator::I32ShrU => push_binop(&mut state.stack, BinOp::ShrU, IntWidth::I32)?,
+            Operator::I32Rotl => push_binop(&mut state.stack, BinOp::Rotl, IntWidth::I32)?,
+            Operator::I32Rotr => push_binop(&mut state.stack, BinOp::Rotr, IntWidth::I32)?,
+            Operator::I32Eq => push_binop(&mut state.stack, BinOp::Eq, IntWidth::I32)?,
+            Operator::I32Ne => push_binop(&mut state.stack, BinOp::Ne, IntWidth::I32)?,
+            Operator::I32LtS => push_binop(&mut state.stack, BinOp::LtS, IntWidth::I32)?,
+            Operator::I32LeS => push_binop(&mut state.stack, BinOp::LeS, IntWidth::I32)?,
+            Operator::I32GtS => push_binop(&mut state.stack, BinOp::GtS, IntWidth::I32)?,
+            Operator::I32GeS => push_binop(&mut state.stack, BinOp::GeS, IntWidth::I32)?,
+            Operator::I32LtU => push_binop(&mut state.stack, BinOp::LtU, IntWidth::I32)?,
+            Operator::I32LeU => push_binop(&mut state.stack, BinOp::LeU, IntWidth::I32)?,
+            Operator::I32GtU => push_binop(&mut state.stack, BinOp::GtU, IntWidth::I32)?,
+            Operator::I32GeU => push_binop(&mut state.stack, BinOp::GeU, IntWidth::I32)?,
+            Operator::I32Eqz => push_unop(&mut state.stack, UnOp::Eqz(IntWidth::I32))?,
+            Operator::I32Clz => push_unop(&mut state.stack, UnOp::Clz(IntWidth::I32))?,
+            Operator::I32Ctz => push_unop(&mut state.stack, UnOp::Ctz(IntWidth::I32))?,
+            Operator::I32Popcnt => push_unop(&mut state.stack, UnOp::Popcnt(IntWidth::I32))?,
 
-            Operator::I64Add => push_binop(&mut frames, BinOp::Add, IntWidth::I64)?,
-            Operator::I64Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I64)?,
-            Operator::I64Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I64)?,
+            Operator::I64Add => push_binop(&mut state.stack, BinOp::Add, IntWidth::I64)?,
+            Operator::I64Sub => push_binop(&mut state.stack, BinOp::Sub, IntWidth::I64)?,
+            Operator::I64Mul => push_binop(&mut state.stack, BinOp::Mul, IntWidth::I64)?,
             Operator::I64DivS => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::DivS, IntWidth::I64)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::DivS, IntWidth::I64)?;
             }
             Operator::I64DivU => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::DivU, IntWidth::I64)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::DivU, IntWidth::I64)?;
             }
             Operator::I64RemS => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::RemS, IntWidth::I64)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::RemS, IntWidth::I64)?;
             }
             Operator::I64RemU => {
-                can_trap = true;
-                push_binop(&mut frames, BinOp::RemU, IntWidth::I64)?;
+                self.can_trap = true;
+                push_binop(&mut state.stack, BinOp::RemU, IntWidth::I64)?;
             }
-            Operator::I64And => push_binop(&mut frames, BinOp::And, IntWidth::I64)?,
-            Operator::I64Or => push_binop(&mut frames, BinOp::Or, IntWidth::I64)?,
-            Operator::I64Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I64)?,
-            Operator::I64Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I64)?,
-            Operator::I64ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I64)?,
-            Operator::I64ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I64)?,
-            Operator::I64Rotl => push_binop(&mut frames, BinOp::Rotl, IntWidth::I64)?,
-            Operator::I64Rotr => push_binop(&mut frames, BinOp::Rotr, IntWidth::I64)?,
-            Operator::I64Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I64)?,
-            Operator::I64Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I64)?,
-            Operator::I64LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I64)?,
-            Operator::I64LeS => push_binop(&mut frames, BinOp::LeS, IntWidth::I64)?,
-            Operator::I64GtS => push_binop(&mut frames, BinOp::GtS, IntWidth::I64)?,
-            Operator::I64GeS => push_binop(&mut frames, BinOp::GeS, IntWidth::I64)?,
-            Operator::I64LtU => push_binop(&mut frames, BinOp::LtU, IntWidth::I64)?,
-            Operator::I64LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I64)?,
-            Operator::I64GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I64)?,
-            Operator::I64GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I64)?,
-            Operator::I64Eqz => push_unop(&mut frames, UnOp::Eqz(IntWidth::I64))?,
-            Operator::I64Clz => push_unop(&mut frames, UnOp::Clz(IntWidth::I64))?,
-            Operator::I64Ctz => push_unop(&mut frames, UnOp::Ctz(IntWidth::I64))?,
-            Operator::I64Popcnt => push_unop(&mut frames, UnOp::Popcnt(IntWidth::I64))?,
+            Operator::I64And => push_binop(&mut state.stack, BinOp::And, IntWidth::I64)?,
+            Operator::I64Or => push_binop(&mut state.stack, BinOp::Or, IntWidth::I64)?,
+            Operator::I64Xor => push_binop(&mut state.stack, BinOp::Xor, IntWidth::I64)?,
+            Operator::I64Shl => push_binop(&mut state.stack, BinOp::Shl, IntWidth::I64)?,
+            Operator::I64ShrS => push_binop(&mut state.stack, BinOp::ShrS, IntWidth::I64)?,
+            Operator::I64ShrU => push_binop(&mut state.stack, BinOp::ShrU, IntWidth::I64)?,
+            Operator::I64Rotl => push_binop(&mut state.stack, BinOp::Rotl, IntWidth::I64)?,
+            Operator::I64Rotr => push_binop(&mut state.stack, BinOp::Rotr, IntWidth::I64)?,
+            Operator::I64Eq => push_binop(&mut state.stack, BinOp::Eq, IntWidth::I64)?,
+            Operator::I64Ne => push_binop(&mut state.stack, BinOp::Ne, IntWidth::I64)?,
+            Operator::I64LtS => push_binop(&mut state.stack, BinOp::LtS, IntWidth::I64)?,
+            Operator::I64LeS => push_binop(&mut state.stack, BinOp::LeS, IntWidth::I64)?,
+            Operator::I64GtS => push_binop(&mut state.stack, BinOp::GtS, IntWidth::I64)?,
+            Operator::I64GeS => push_binop(&mut state.stack, BinOp::GeS, IntWidth::I64)?,
+            Operator::I64LtU => push_binop(&mut state.stack, BinOp::LtU, IntWidth::I64)?,
+            Operator::I64LeU => push_binop(&mut state.stack, BinOp::LeU, IntWidth::I64)?,
+            Operator::I64GtU => push_binop(&mut state.stack, BinOp::GtU, IntWidth::I64)?,
+            Operator::I64GeU => push_binop(&mut state.stack, BinOp::GeU, IntWidth::I64)?,
+            Operator::I64Eqz => push_unop(&mut state.stack, UnOp::Eqz(IntWidth::I64))?,
+            Operator::I64Clz => push_unop(&mut state.stack, UnOp::Clz(IntWidth::I64))?,
+            Operator::I64Ctz => push_unop(&mut state.stack, UnOp::Ctz(IntWidth::I64))?,
+            Operator::I64Popcnt => push_unop(&mut state.stack, UnOp::Popcnt(IntWidth::I64))?,
 
-            Operator::I32WrapI64 => push_unop(&mut frames, UnOp::WrapI64)?,
-            Operator::I64ExtendI32S => push_unop(&mut frames, UnOp::ExtendI32S)?,
-            Operator::I64ExtendI32U => push_unop(&mut frames, UnOp::ExtendI32U)?,
-            Operator::I32Extend8S => push_unop(&mut frames, UnOp::Extend8S(IntWidth::I32))?,
-            Operator::I32Extend16S => push_unop(&mut frames, UnOp::Extend16S(IntWidth::I32))?,
-            Operator::I64Extend8S => push_unop(&mut frames, UnOp::Extend8S(IntWidth::I64))?,
-            Operator::I64Extend16S => push_unop(&mut frames, UnOp::Extend16S(IntWidth::I64))?,
-            Operator::I64Extend32S => push_unop(&mut frames, UnOp::Extend32S)?,
+            Operator::I32WrapI64 => push_unop(&mut state.stack, UnOp::WrapI64)?,
+            Operator::I64ExtendI32S => push_unop(&mut state.stack, UnOp::ExtendI32S)?,
+            Operator::I64ExtendI32U => push_unop(&mut state.stack, UnOp::ExtendI32U)?,
+            Operator::I32Extend8S => push_unop(&mut state.stack, UnOp::Extend8S(IntWidth::I32))?,
+            Operator::I32Extend16S => push_unop(&mut state.stack, UnOp::Extend16S(IntWidth::I32))?,
+            Operator::I64Extend8S => push_unop(&mut state.stack, UnOp::Extend8S(IntWidth::I64))?,
+            Operator::I64Extend16S => push_unop(&mut state.stack, UnOp::Extend16S(IntWidth::I64))?,
+            Operator::I64Extend32S => push_unop(&mut state.stack, UnOp::Extend32S)?,
 
             Operator::Select | Operator::TypedSelect { .. } => {
-                let frame = current_frame_mut(&mut frames)?;
-                let (cond, _) = pop_stack(frame)?;
-                let (else_branch, else_ty) = pop_stack(frame)?;
-                let (then_branch, _) = pop_stack(frame)?;
-                frame.stack.push((
+                let (cond, _) = pop_val(&mut state.stack)?;
+                let (else_branch, else_ty) = pop_val(&mut state.stack)?;
+                let (then_branch, _) = pop_val(&mut state.stack)?;
+                state.stack.push((
                     Expr::If {
                         cond: Box::new(cond),
                         then_branch: Box::new(then_branch),
@@ -762,127 +1422,14 @@ fn lift_function(
                 ));
             }
 
-            Operator::If { blockty } => {
-                let result_ty = lift_block_type(blockty, ctx)?;
-                let outer = current_frame_mut(&mut frames)?;
-                let (cond, _) = pop_stack(outer)?;
-                let pre_locals = outer.locals.clone();
-                let pre_poisoned = outer.poisoned_locals.clone();
-                frames.push(BlockFrame {
-                    kind: FrameKind::If(Box::new(IfFrame {
-                        cond,
-                        pre_locals: pre_locals.clone(),
-                        then_expr: None,
-                        then_writes: HashSet::new(),
-                    })),
-                    result_ty,
-                    stack: Vec::new(),
-                    bindings: Vec::new(),
-                    locals: pre_locals,
-                    local_writes: HashSet::new(),
-                    poisoned_locals: pre_poisoned,
-                    unreachable: false,
-                    dead_depth: 0,
-                });
-            }
-            Operator::Else => {
-                let frame = current_frame_mut(&mut frames)?;
-                let then_val = if frame.unreachable {
-                    Expr::Trap {
-                        kind: TrapKind::Unreachable,
-                        ty: frame.result_ty.clone(),
-                    }
-                } else {
-                    pop_branch_result(frame)?
-                };
-                let then_bindings = std::mem::take(&mut frame.bindings);
-                let then_expr = fold_bindings(then_bindings, then_val);
-                let writes = std::mem::take(&mut frame.local_writes);
-                frame.stack.clear();
-                frame.unreachable = false;
-                frame.dead_depth = 0;
-                match &mut frame.kind {
-                    FrameKind::If(if_frame) => {
-                        if_frame.then_expr = Some(then_expr);
-                        if_frame.then_writes = writes;
-                        frame.locals = if_frame.pre_locals.clone();
-                    }
-                    FrameKind::Func => {
-                        return Err(TranspileError::InvalidIr(
-                            "unexpected else outside if block".to_string(),
-                        ));
-                    }
-                }
-            }
-            Operator::End => {
-                let frame = frames
-                    .pop()
-                    .ok_or_else(|| TranspileError::InvalidIr("unmatched end".to_string()))?;
-                match frame.kind {
-                    FrameKind::Func => {
-                        let tail = if frame.unreachable {
-                            Expr::Trap {
-                                kind: TrapKind::Unreachable,
-                                ty: frame.result_ty.clone(),
-                            }
-                        } else {
-                            pop_result_from_vec(frame.stack, &frame.result_ty)?
-                        };
-                        let body = fold_bindings(frame.bindings, tail);
-                        return Ok(FuncDef {
-                            name: entry.name.clone(),
-                            params,
-                            result: entry.sig.result.clone(),
-                            uses_effects,
-                            can_trap,
-                            body,
-                        });
-                    }
-                    FrameKind::If(if_frame) => {
-                        let IfFrame {
-                            cond,
-                            then_expr,
-                            then_writes,
-                            ..
-                        } = *if_frame;
-                        let tail = if frame.unreachable {
-                            Expr::Trap {
-                                kind: TrapKind::Unreachable,
-                                ty: frame.result_ty.clone(),
-                            }
-                        } else {
-                            pop_result_from_vec(frame.stack, &frame.result_ty)?
-                        };
-                        let (then_body, else_body) = match then_expr {
-                            Some(t) => (t, fold_bindings(frame.bindings, tail)),
-                            None => (fold_bindings(frame.bindings, tail), Expr::Unit),
-                        };
-                        let if_expr = Expr::If {
-                            cond: Box::new(cond),
-                            then_branch: Box::new(then_body),
-                            else_branch: Box::new(else_body),
-                            result_ty: frame.result_ty.clone(),
-                        };
-                        let outer = current_frame_mut(&mut frames)?;
-                        outer.poisoned_locals.extend(then_writes);
-                        outer.poisoned_locals.extend(frame.local_writes);
-                        if !matches!(frame.result_ty, Ty::Unit) {
-                            outer.stack.push((if_expr, frame.result_ty));
-                        }
-                    }
-                }
-            }
-
             Operator::StructNew { struct_type_index } => {
-                let sdef = ctx.struct_def(struct_type_index)?;
-                let frame = current_frame_mut(&mut frames)?;
+                let sdef = self.ctx.struct_def(*struct_type_index)?;
                 let mut fields = Vec::with_capacity(sdef.fields.len());
                 for _ in 0..sdef.fields.len() {
-                    let (expr, _) = pop_stack(frame)?;
-                    fields.push(expr);
+                    fields.push(pop_val(&mut state.stack)?.0);
                 }
                 fields.reverse();
-                frame.stack.push((
+                state.stack.push((
                     Expr::StructNew {
                         struct_name: sdef.name.clone(),
                         fields,
@@ -894,16 +1441,15 @@ fn lift_function(
                 struct_type_index,
                 field_index,
             } => {
-                let sdef = ctx.struct_def(struct_type_index)?;
-                let fdef = sdef.fields.get(field_index as usize).ok_or_else(|| {
+                let sdef = self.ctx.struct_def(*struct_type_index)?;
+                let fdef = sdef.fields.get(*field_index as usize).ok_or_else(|| {
                     TranspileError::InvalidIr(format!(
                         "unknown field {field_index} on struct {}",
                         sdef.name
                     ))
                 })?;
-                let frame = current_frame_mut(&mut frames)?;
-                let (target, _) = pop_stack(frame)?;
-                frame.stack.push((
+                let (target, _) = pop_val(&mut state.stack)?;
+                state.stack.push((
                     Expr::StructGet {
                         struct_name: sdef.name.clone(),
                         field_name: fdef.name.clone(),
@@ -914,19 +1460,21 @@ fn lift_function(
             }
 
             Operator::Call { function_index } => {
-                let callee = ctx.all_funcs.get(function_index as usize).ok_or_else(|| {
-                    TranspileError::InvalidIr(format!("unknown call target {function_index}"))
-                })?;
-                let frame = current_frame_mut(&mut frames)?;
+                let callee = self
+                    .ctx
+                    .all_funcs
+                    .get(*function_index as usize)
+                    .ok_or_else(|| {
+                        TranspileError::InvalidIr(format!("unknown call target {function_index}"))
+                    })?;
                 let mut args = Vec::with_capacity(callee.sig.params.len());
                 for _ in 0..callee.sig.params.len() {
-                    let (arg, _) = pop_stack(frame)?;
-                    args.push(arg);
+                    args.push(pop_val(&mut state.stack)?.0);
                 }
                 args.reverse();
                 let call_expr = match callee.kind {
                     FuncKind::Effect => {
-                        uses_effects = true;
+                        self.uses_effects = true;
                         Expr::EffectCall {
                             effect: callee.name.clone(),
                             args,
@@ -938,74 +1486,239 @@ fn lift_function(
                     },
                 };
                 if matches!(callee.sig.result, Ty::Unit) {
-                    let name = next_fresh("_eff");
-                    frame.bindings.push((name, Ty::Unit, call_expr));
+                    let name = self.fresh("_eff");
+                    binds.push((name, Ty::Unit, call_expr));
                 } else if callee.kind == FuncKind::Effect {
-                    let name = next_fresh("res");
-                    frame
-                        .bindings
-                        .push((name.clone(), callee.sig.result.clone(), call_expr));
-                    frame
+                    let name = self.fresh("res");
+                    binds.push((name.clone(), callee.sig.result.clone(), call_expr));
+                    state
                         .stack
                         .push((Expr::Var(name), callee.sig.result.clone()));
                 } else {
-                    frame.stack.push((call_expr, callee.sig.result.clone()));
+                    state.stack.push((call_expr, callee.sig.result.clone()));
                 }
             }
 
             other => {
                 return Err(TranspileError::Unsupported {
-                    feature: operator_category(&other),
+                    feature: operator_category(other),
                     detail: format!("{other:?}"),
                 });
             }
         }
+        Ok(())
     }
-
-    Err(TranspileError::InvalidIr(format!(
-        "unexpected end of function body for '{}'",
-        entry.name
-    )))
 }
 
-fn current_frame_mut(frames: &mut [BlockFrame]) -> Result<&mut BlockFrame, TranspileError> {
-    frames
-        .last_mut()
-        .ok_or_else(|| TranspileError::InvalidIr("empty block stack".to_string()))
+/// Drops dead continuations, inlines single-use continuations, and emits `LetFun` otherwise.
+fn finalize_cont(
+    name: String,
+    params: Vec<(String, Ty)>,
+    ret_ty: Ty,
+    cont_body: Expr,
+    body: Expr,
+) -> Expr {
+    match count_cont_calls(&body, &name) {
+        0 => body,
+        1 => inline_single_cont(body, &name, &params, cont_body),
+        _ => Expr::LetFun {
+            name,
+            params,
+            ret_ty,
+            fun_body: Box::new(cont_body),
+            body: Box::new(body),
+        },
+    }
 }
 
-fn pop_stack(frame: &mut BlockFrame) -> Result<(Expr, Ty), TranspileError> {
-    frame
-        .stack
+fn count_cont_calls(expr: &Expr, target: &str) -> usize {
+    match expr {
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => 0,
+        Expr::CallCont { cont, args } => {
+            usize::from(cont == target)
+                + args.iter().map(|a| count_cont_calls(a, target)).sum::<usize>()
+        }
+        Expr::Call { args, .. } | Expr::EffectCall { args, .. } => {
+            args.iter().map(|a| count_cont_calls(a, target)).sum()
+        }
+        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
+            count_cont_calls(value, target) + count_cont_calls(body, target)
+        }
+        Expr::LetFun { fun_body, body, .. } => {
+            count_cont_calls(fun_body, target) + count_cont_calls(body, target)
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            count_cont_calls(lhs, target) + count_cont_calls(rhs, target)
+        }
+        Expr::UnOp { operand, .. } | Expr::Ok(operand) => count_cont_calls(operand, target),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            count_cont_calls(cond, target)
+                + count_cont_calls(then_branch, target)
+                + count_cont_calls(else_branch, target)
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            count_cont_calls(scrutinee, target)
+                + cases
+                    .iter()
+                    .map(|c| count_cont_calls(c, target))
+                    .sum::<usize>()
+                + count_cont_calls(default, target)
+        }
+        Expr::StructNew { fields, .. } => {
+            fields.iter().map(|f| count_cont_calls(f, target)).sum()
+        }
+        Expr::StructGet { target: t, .. } => count_cont_calls(t, target),
+    }
+}
+
+fn inline_single_cont(
+    expr: Expr,
+    target: &str,
+    params: &[(String, Ty)],
+    cont_body: Expr,
+) -> Expr {
+    match expr {
+        Expr::CallCont { cont, args } if cont == target => {
+            let binds: Vec<(String, Ty, Expr)> = params
+                .iter()
+                .zip(args)
+                .filter(|((_, ty), _)| !matches!(ty, Ty::Unit))
+                .map(|((pname, pty), arg)| (pname.clone(), pty.clone(), arg))
+                .collect();
+            fold_bindings(binds, cont_body)
+        }
+        Expr::Let {
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            if count_cont_calls(&value, target) == 1 {
+                Expr::Let {
+                    name,
+                    ty,
+                    value: Box::new(inline_single_cont(*value, target, params, cont_body)),
+                    body,
+                }
+            } else {
+                Expr::Let {
+                    name,
+                    ty,
+                    value,
+                    body: Box::new(inline_single_cont(*body, target, params, cont_body)),
+                }
+            }
+        }
+        Expr::LetFun {
+            name,
+            params: fp,
+            ret_ty,
+            fun_body,
+            body,
+        } => {
+            if count_cont_calls(&fun_body, target) == 1 {
+                Expr::LetFun {
+                    name,
+                    params: fp,
+                    ret_ty,
+                    fun_body: Box::new(inline_single_cont(*fun_body, target, params, cont_body)),
+                    body,
+                }
+            } else {
+                Expr::LetFun {
+                    name,
+                    params: fp,
+                    ret_ty,
+                    fun_body,
+                    body: Box::new(inline_single_cont(*body, target, params, cont_body)),
+                }
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            result_ty,
+        } => {
+            if count_cont_calls(&then_branch, target) == 1 {
+                Expr::If {
+                    cond,
+                    then_branch: Box::new(inline_single_cont(
+                        *then_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    else_branch,
+                    result_ty,
+                }
+            } else {
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch: Box::new(inline_single_cont(
+                        *else_branch,
+                        target,
+                        params,
+                        cont_body,
+                    )),
+                    result_ty,
+                }
+            }
+        }
+        Expr::Switch {
+            scrutinee,
+            mut cases,
+            default,
+            result_ty,
+        } => {
+            if let Some(pos) = cases.iter().position(|c| count_cont_calls(c, target) == 1) {
+                let c = std::mem::replace(&mut cases[pos], Expr::Unit);
+                cases[pos] = inline_single_cont(c, target, params, cont_body);
+                Expr::Switch {
+                    scrutinee,
+                    cases,
+                    default,
+                    result_ty,
+                }
+            } else {
+                Expr::Switch {
+                    scrutinee,
+                    cases,
+                    default: Box::new(inline_single_cont(*default, target, params, cont_body)),
+                    result_ty,
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+fn pop_val(stack: &mut Vec<(Expr, Ty)>) -> Result<(Expr, Ty), TranspileError> {
+    stack
         .pop()
         .ok_or_else(|| TranspileError::InvalidIr("value stack underflow".to_string()))
 }
 
-fn pop_branch_result(frame: &mut BlockFrame) -> Result<Expr, TranspileError> {
-    if matches!(frame.result_ty, Ty::Unit) {
-        Ok(Expr::Unit)
-    } else {
-        Ok(pop_stack(frame)?.0)
-    }
-}
-
-fn pop_result_from_vec(mut stack: Vec<(Expr, Ty)>, expected: &Ty) -> Result<Expr, TranspileError> {
-    if matches!(expected, Ty::Unit) {
-        Ok(Expr::Unit)
-    } else {
-        stack
-            .pop()
-            .map(|(e, _)| e)
-            .ok_or_else(|| TranspileError::InvalidIr("missing block result value".to_string()))
-    }
-}
-
-fn push_binop(frames: &mut [BlockFrame], op: BinOp, width: IntWidth) -> Result<(), TranspileError> {
-    let frame = current_frame_mut(frames)?;
-    let (rhs, _) = pop_stack(frame)?;
-    let (lhs, _) = pop_stack(frame)?;
+fn push_binop(
+    stack: &mut Vec<(Expr, Ty)>,
+    op: BinOp,
+    width: IntWidth,
+) -> Result<(), TranspileError> {
+    let (rhs, _) = pop_val(stack)?;
+    let (lhs, _) = pop_val(stack)?;
     let result_ty = op.result_ty(width);
-    frame.stack.push((
+    stack.push((
         Expr::BinOp {
             op,
             width,
@@ -1017,11 +1730,10 @@ fn push_binop(frames: &mut [BlockFrame], op: BinOp, width: IntWidth) -> Result<(
     Ok(())
 }
 
-fn push_unop(frames: &mut [BlockFrame], op: UnOp) -> Result<(), TranspileError> {
-    let frame = current_frame_mut(frames)?;
-    let (operand, _) = pop_stack(frame)?;
+fn push_unop(stack: &mut Vec<(Expr, Ty)>, op: UnOp) -> Result<(), TranspileError> {
+    let (operand, _) = pop_val(stack)?;
     let result_ty = op.result_ty();
-    frame.stack.push((
+    stack.push((
         Expr::UnOp {
             op,
             operand: Box::new(operand),
@@ -1053,7 +1765,6 @@ fn operator_category(op: &Operator<'_>) -> &'static str {
         | Operator::MemoryCopy { .. }
         | Operator::MemoryFill { .. } => "linear-memory",
         Operator::Loop { .. } => "loop",
-        Operator::Br { .. } | Operator::BrIf { .. } | Operator::BrTable { .. } => "branch",
         Operator::CallIndirect { .. } => "indirect-call",
         Operator::GlobalGet { .. } | Operator::GlobalSet { .. } => "globals",
         Operator::StructSet { .. } => "mutable-struct-field",
@@ -1064,6 +1775,10 @@ fn operator_category(op: &Operator<'_>) -> &'static str {
         _ => "instruction",
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pass 3: Effect propagation, trap propagation, and monadic trap lowering.
+// ---------------------------------------------------------------------------
 
 /// Fixed-point propagation of `uses_effects` across internal function calls.
 fn propagate_effects(functions: &mut [FuncDef]) {
@@ -1095,13 +1810,17 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
         Expr::Call { func, args } => {
             targets.contains(func) || args.iter().any(|a| expr_calls_any(a, targets))
         }
+        Expr::CallCont { args, .. } => args.iter().any(|a| expr_calls_any(a, targets)),
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
             expr_calls_any(value, targets) || expr_calls_any(body, targets)
+        }
+        Expr::LetFun { fun_body, body, .. } => {
+            expr_calls_any(fun_body, targets) || expr_calls_any(body, targets)
         }
         Expr::BinOp { lhs, rhs, .. } => {
             expr_calls_any(lhs, targets) || expr_calls_any(rhs, targets)
         }
-        Expr::UnOp { operand, .. } => expr_calls_any(operand, targets),
+        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any(operand, targets),
         Expr::If {
             cond,
             then_branch,
@@ -1112,9 +1831,18 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
                 || expr_calls_any(then_branch, targets)
                 || expr_calls_any(else_branch, targets)
         }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            expr_calls_any(scrutinee, targets)
+                || cases.iter().any(|c| expr_calls_any(c, targets))
+                || expr_calls_any(default, targets)
+        }
         Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any(f, targets)),
         Expr::StructGet { target, .. } => expr_calls_any(target, targets),
-        Expr::Ok(inner) => expr_calls_any(inner, targets),
     }
 }
 
@@ -1153,11 +1881,16 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
         Expr::Call { func, args } => {
             trapping.contains(func) || args.iter().any(|a| expr_calls_any_trap(a, trapping))
         }
-        Expr::EffectCall { args, .. } => args.iter().any(|a| expr_calls_any_trap(a, trapping)),
+        Expr::CallCont { args, .. } | Expr::EffectCall { args, .. } => {
+            args.iter().any(|a| expr_calls_any_trap(a, trapping))
+        }
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
             expr_calls_any_trap(value, trapping) || expr_calls_any_trap(body, trapping)
         }
-        Expr::UnOp { operand, .. } => expr_calls_any_trap(operand, trapping),
+        Expr::LetFun { fun_body, body, .. } => {
+            expr_calls_any_trap(fun_body, trapping) || expr_calls_any_trap(body, trapping)
+        }
+        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any_trap(operand, trapping),
         Expr::If {
             cond,
             then_branch,
@@ -1168,9 +1901,18 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
                 || expr_calls_any_trap(then_branch, trapping)
                 || expr_calls_any_trap(else_branch, trapping)
         }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            expr_calls_any_trap(scrutinee, trapping)
+                || cases.iter().any(|c| expr_calls_any_trap(c, trapping))
+                || expr_calls_any_trap(default, trapping)
+        }
         Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any_trap(f, trapping)),
         Expr::StructGet { target, .. } => expr_calls_any_trap(target, trapping),
-        Expr::Ok(inner) => expr_calls_any_trap(inner, trapping),
     }
 }
 
@@ -1216,7 +1958,7 @@ impl TrapLowerCtx<'_> {
 
     fn is_direct_monadic(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::Trap { .. } | Expr::Ok(_) | Expr::TryLet { .. } => true,
+            Expr::Trap { .. } | Expr::Ok(_) | Expr::TryLet { .. } | Expr::CallCont { .. } => true,
             Expr::BinOp { op, .. } => op.can_trap(),
             Expr::Call { func, .. } => self.trapping_funcs.contains(func),
             _ => false,
@@ -1235,8 +1977,6 @@ impl TrapLowerCtx<'_> {
                 let mut binds = Vec::new();
                 let value = *value;
                 if self.is_direct_monadic(&value) {
-                    // Hoist any trapping subexpressions inside the direct monadic value's args,
-                    // then reuse `name` directly for the `TryLet` binding.
                     let mon_val = self.lower_direct_monadic_args(value, &mut binds);
                     let mon_body = self.lower_monadic(*body);
                     let tail = Expr::TryLet {
@@ -1258,6 +1998,23 @@ impl TrapLowerCtx<'_> {
                     wrap_try_binds(binds, tail)
                 }
             }
+            Expr::LetFun {
+                name,
+                params,
+                ret_ty,
+                fun_body,
+                body,
+            } => {
+                let fun_body = self.lower_monadic(*fun_body);
+                let body = self.lower_monadic(*body);
+                Expr::LetFun {
+                    name,
+                    params,
+                    ret_ty,
+                    fun_body: Box::new(fun_body),
+                    body: Box::new(body),
+                }
+            }
             Expr::If {
                 cond,
                 then_branch,
@@ -1272,6 +2029,24 @@ impl TrapLowerCtx<'_> {
                     cond: Box::new(pure_cond),
                     then_branch: Box::new(mon_then),
                     else_branch: Box::new(mon_else),
+                    result_ty,
+                };
+                wrap_try_binds(binds, tail)
+            }
+            Expr::Switch {
+                scrutinee,
+                cases,
+                default,
+                result_ty,
+            } => {
+                let mut binds = Vec::new();
+                let pure_scrut = self.lower_pure(*scrutinee, &mut binds);
+                let mon_cases = cases.into_iter().map(|c| self.lower_monadic(c)).collect();
+                let mon_default = self.lower_monadic(*default);
+                let tail = Expr::Switch {
+                    scrutinee: Box::new(pure_scrut),
+                    cases: mon_cases,
+                    default: Box::new(mon_default),
                     result_ty,
                 };
                 wrap_try_binds(binds, tail)
@@ -1317,6 +2092,13 @@ impl TrapLowerCtx<'_> {
                     .map(|a| self.lower_pure(a, binds))
                     .collect();
                 Expr::Call { func, args }
+            }
+            Expr::CallCont { cont, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::CallCont { cont, args }
             }
             other => other,
         }
@@ -1371,6 +2153,13 @@ impl TrapLowerCtx<'_> {
                 } else {
                     node
                 }
+            }
+            Expr::CallCont { cont, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::CallCont { cont, args }
             }
             Expr::EffectCall { effect, args } => {
                 let args = args
@@ -1452,15 +2241,11 @@ impl TrapLowerCtx<'_> {
             }
             Expr::Trap { kind, ty } => {
                 let name = self.fresh();
-                binds.push((
-                    name.clone(),
-                    ty.clone(),
-                    Expr::Trap { kind, ty },
-                ));
+                binds.push((name.clone(), ty.clone(), Expr::Trap { kind, ty }));
                 Expr::Var(name)
             }
             Expr::Ok(inner) => self.lower_pure(*inner, binds),
-            Expr::TryLet { .. } => expr,
+            Expr::TryLet { .. } | Expr::LetFun { .. } | Expr::Switch { .. } => expr,
         }
     }
 }

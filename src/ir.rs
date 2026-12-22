@@ -317,6 +317,37 @@ pub enum Expr {
         /// Continuation returning a `WasmRes` expression.
         body: Box<Expr>,
     },
+    /// Local join-point continuation (`let name (p0 : T0) ... : ret_ty := fun_body in body`).
+    LetFun {
+        /// Continuation identifier.
+        name: String,
+        /// Typed parameters (always non-empty; uses `("_u", Ty::Unit)` when carrying no values).
+        params: Vec<(String, Ty)>,
+        /// Unwrapped return type of the continuation body (emitted as `WasmRes ret_ty` when `can_trap`).
+        ret_ty: Ty,
+        /// Continuation body.
+        fun_body: Box<Expr>,
+        /// Expression in which `name` is in scope.
+        body: Box<Expr>,
+    },
+    /// Jump to a local join-point continuation bound by [`Expr::LetFun`].
+    CallCont {
+        /// Continuation identifier.
+        cont: String,
+        /// Argument expressions.
+        args: Vec<Expr>,
+    },
+    /// Multi-way integer dispatch lowered from `br_table`.
+    Switch {
+        /// Integer scrutinee expression.
+        scrutinee: Box<Expr>,
+        /// Case expressions indexed by `0, 1, ..., cases.len() - 1`.
+        cases: Vec<Expr>,
+        /// Default case expression.
+        default: Box<Expr>,
+        /// Unwrapped result type of every arm.
+        result_ty: Ty,
+    },
     /// Unit literal.
     Unit,
 }

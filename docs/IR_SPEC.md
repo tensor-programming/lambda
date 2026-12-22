@@ -55,6 +55,9 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Trap | `(trap unreachable)` | Explicit runtime trap inside `WasmRes` |
 | Ok | `(ok expr)` | Pure value lifted into `WasmRes` |
 | Try-let | `(try-let (name ty) value body)` | Monadic bind (`wasm_bind value (fun name : ty => body)`) |
+| Join-point continuation | `(let-cont (name ((p ty) ...) ret) fun_body body)` | Local continuation for structured `block`/`br`/`br_if`/`br_table` and live-out local mutations |
+| Continuation jump | `(jump cont arg0 ...)` | Tail jump to a local continuation (distinct from `call` so `eff` is never threaded) |
+| Switch | `(switch (result ty) scrutinee (0 case0) ... (default def))` | Multi-way dispatch lowered from `br_table` |
 | Conditional | `(if (result ty) cond then else)` | Branch taken when `cond != 0`; also used to lift `select` |
 | Struct construct | `(struct.new Name f0 f1 ...)` | Fields in declaration order |
 | Struct read | `(struct.get Name.field target)` | Named field projection |
@@ -91,6 +94,8 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | `wrap_i64` / `extend_i32_s` / `extend_i32_u` | `wasmWrapI64` / `wasmExtendI32S` / `wasmExtendI32U` | `i32_wrap_i64` / `i64_extend_i32_s` / `i64_extend_i32_u` |
 | `extend8_s` / `extend16_s` / `extend32_s` | `wasmExtend8S` / `wasmExtend16S` / `wasmExtend32S` | `i32_extend8_s` / `i32_extend16_s` / `i64_extend8_s` / `i64_extend16_s` / `i64_extend32_s` |
 | `(trap unreachable)` / `(ok e)` / `(try-let ...)` | `Except.error Trap.unreachable` / `Except.ok e` / `let x <- v` | `(Err TrapUnreachable)` / `(Ok e)` / `(wasm_bind v (fun x : ty => b))` |
+| `(let-cont (k ...) fb b)` / `(jump k ...)` | `let k ... := fb` (newline) `b` / `(k ...)` | `let k ... : Ret := fb in b` / `(k ...)` |
+| `(switch ... s (0 c0) ... (default d))` | `match s with \| 0 => c0 ...` | `(match bv_unsigned s with \| 0 => c0 ... \| _ => d end)` |
 | `eq` / `ne` | `wasmBool (a == b)` / `wasmBool (a != b)` | `bv_eq` / `bv_ne` |
 | `lt_s` / `le_s` / `gt_s` / `ge_s` | `wasmBool (a < b)` etc. | `bv_lt_s` / `bv_le_s` / `bv_gt_s` / `bv_ge_s` |
 | `lt_u` / `le_u` / `gt_u` / `ge_u` | `wasmBool (a < b)` etc. (placeholder) | `bv_lt_u` / `bv_le_u` / `bv_gt_u` / `bv_ge_u` |

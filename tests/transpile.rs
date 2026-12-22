@@ -3,6 +3,7 @@ use lambda::{TranspileError, emit_lean, emit_rocq, emit_rocq_standalone, emit_se
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
 const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 const TRAPS_AND_CONV_WAT: &str = include_str!("../examples/traps_and_conv.wat");
+const CONTROL_FLOW_WAT: &str = include_str!("../examples/control_flow.wat");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -195,6 +196,40 @@ fn propagates_traps_transitively() {
     let rocq = emit_rocq(&module);
     assert!(rocq.contains("Definition outer (a : WasmI32) (b : WasmI32) : WasmRes WasmI32 :="));
     assert!(rocq.contains("wasm_bind ((inner a b))"));
+}
+
+#[test]
+fn lifts_structured_control_flow_and_live_out_locals() {
+    let module = lift_wat(CONTROL_FLOW_WAT).expect("control_flow.wat should lift cleanly");
+
+    let is_trapping = |name: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"))
+            .can_trap
+    };
+
+    assert!(!is_trapping("guard_return"));
+    assert!(!is_trapping("classify"));
+    assert!(!is_trapping("early_exit"));
+    assert!(!is_trapping("abs_plus_one"));
+    assert!(!is_trapping("branch_mut_local"));
+    assert!(is_trapping("safe_div_early_return"));
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("match bv_unsigned"));
+    assert!(rocq.contains("Definition safe_div_early_return (a : WasmI32) (b : WasmI32) : WasmRes WasmI32 :="));
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("(switch (result i32)"));
+    assert!(sexp.contains("(def-trap safe_div_early_return"));
+
+    // Confirm bank.wat stays in clean direct style with no continuation boilerplate.
+    let bank = lift_wat(BANK_WAT).expect("bank.wat should lift cleanly");
+    let bank_rocq = emit_rocq(&bank);
+    assert!(!bank_rocq.contains("let k_"));
 }
 
 #[test]

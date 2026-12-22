@@ -242,6 +242,52 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             let _ = writeln!(out);
             write_expr(out, body, effectful, spaces);
         }
+        Expr::LetFun {
+            name,
+            params,
+            ret_ty,
+            fun_body,
+            body,
+        } => {
+            indent(out, spaces);
+            let _ = write!(out, "let {}", sanitize_ident(name));
+            for (pname, pty) in params {
+                let _ = write!(out, " ({} : {})", sanitize_ident(pname), ty_lean(pty));
+            }
+            let _ = writeln!(out, " : {} :=", ty_lean(ret_ty));
+            write_expr(out, fun_body, effectful, spaces + 2);
+            let _ = writeln!(out);
+            write_expr(out, body, effectful, spaces);
+        }
+        Expr::CallCont { cont, args } => {
+            indent(out, spaces);
+            let _ = write!(out, "({}", sanitize_ident(cont));
+            for arg in args {
+                out.push(' ');
+                write_arg(out, arg, effectful);
+            }
+            out.push(')');
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            indent(out, spaces);
+            out.push_str("match (");
+            write_expr(out, scrutinee, effectful, 0);
+            let _ = writeln!(out, ") with");
+            for (idx, case) in cases.iter().enumerate() {
+                indent(out, spaces);
+                let _ = write!(out, "| {idx} => ");
+                write_expr(out, case, effectful, 0);
+                let _ = writeln!(out);
+            }
+            indent(out, spaces);
+            out.push_str("| _ => ");
+            write_expr(out, default, effectful, 0);
+        }
         Expr::Unit => {
             indent(out, spaces);
             out.push_str("()");

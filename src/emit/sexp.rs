@@ -232,6 +232,55 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
             write_expr(out, body, spaces + 2);
             out.push(')');
         }
+        Expr::LetFun {
+            name,
+            params,
+            ret_ty,
+            fun_body,
+            body,
+        } => {
+            let _ = write!(out, "(let-cont ({name} (");
+            for (i, (pname, pty)) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "({pname} {})", ty_sexp(pty));
+            }
+            let _ = writeln!(out, ") {})", ty_sexp(ret_ty));
+            write_expr(out, fun_body, spaces + 2);
+            out.push('\n');
+            write_expr(out, body, spaces + 2);
+            out.push(')');
+        }
+        Expr::CallCont { cont, args } => {
+            let _ = write!(out, "(jump {cont}");
+            for arg in args {
+                out.push(' ');
+                write_expr(out, arg, 0);
+            }
+            out.push(')');
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            result_ty,
+        } => {
+            let _ = write!(out, "(switch (result {}) ", ty_sexp(result_ty));
+            write_expr(out, scrutinee, 0);
+            for (idx, case) in cases.iter().enumerate() {
+                out.push('\n');
+                indent(out, spaces + 2);
+                let _ = write!(out, "({idx} ");
+                write_expr(out, case, 0);
+                out.push(')');
+            }
+            out.push('\n');
+            indent(out, spaces + 2);
+            out.push_str("(default ");
+            write_expr(out, default, 0);
+            out.push_str("))");
+        }
         Expr::Unit => out.push_str("()"),
     }
 }

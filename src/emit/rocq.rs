@@ -90,7 +90,7 @@ fn write_rocq_body(out: &mut String, module: &Module) {
         } else {
             let _ = writeln!(out, " : {} :=", ty_rocq(&func.result));
         }
-        write_expr(out, &func.body, &effectful_funcs, 2);
+        write_expr(out, &func.body, &effectful_funcs, func.can_trap, 2);
         let _ = writeln!(out, ".");
         let _ = writeln!(out);
     }
@@ -112,7 +112,13 @@ fn indent(out: &mut String, spaces: usize) {
     }
 }
 
-fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: usize) {
+fn write_expr(
+    out: &mut String,
+    expr: &Expr,
+    effectful: &HashSet<&str>,
+    in_trap: bool,
+    spaces: usize,
+) {
     match expr {
         Expr::IntLit { width, value } => {
             indent(out, spaces);
@@ -130,13 +136,13 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         } => {
             indent(out, spaces);
             let _ = write!(out, "let {} : {} := ", sanitize_ident(name), ty_rocq(ty));
-            write_expr(out, value, effectful, 0);
+            write_expr(out, value, effectful, in_trap, 0);
             let _ = writeln!(out, " in");
-            write_expr(out, body, effectful, spaces);
+            write_expr(out, body, effectful, in_trap, spaces);
         }
         Expr::BinOp { op, lhs, rhs, .. } => {
             indent(out, spaces);
-            write_binop(out, *op, lhs, rhs, effectful);
+            write_binop(out, *op, lhs, rhs, effectful, in_trap);
         }
         Expr::UnOp { op, operand } => {
             indent(out, spaces);
@@ -155,7 +161,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
                 UnOp::Extend32S => "i64_extend32_s",
             };
             let _ = write!(out, "({helper} ");
-            write_arg(out, operand, effectful);
+            write_arg(out, operand, effectful, in_trap);
             out.push(')');
         }
         Expr::If {
@@ -166,13 +172,66 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         } => {
             indent(out, spaces);
             out.push_str("(if wasm_truth (");
-            write_expr(out, cond, effectful, 0);
+            write_expr(out, cond, effectful, in_trap, 0);
             let _ = writeln!(out, ") then");
-            write_expr(out, then_branch, effectful, spaces + 2);
+            write_expr(out, then_branch, effectful, in_trap, spaces + 2);
             let _ = writeln!(out);
             indent(out, spaces);
             let _ = writeln!(out, "else");
-            write_expr(out, else_branch, effectful, spaces + 2);
+            write_expr(out, else_branch, effectful, in_trap, spaces + 2);
+            out.push(')');
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            indent(out, spaces);
+            out.push_str("(match bv_unsigned (");
+            write_expr(out, scrutinee, effectful, in_trap, 0);
+            let _ = writeln!(out, ") with");
+            for (idx, case) in cases.iter().enumerate() {
+                indent(out, spaces);
+                let _ = write!(out, "| {idx} => ");
+                write_expr(out, case, effectful, in_trap, 0);
+                let _ = writeln!(out);
+            }
+            indent(out, spaces);
+            out.push_str("| _ => ");
+            write_expr(out, default, effectful, in_trap, 0);
+            let _ = writeln!(out);
+            indent(out, spaces);
+            out.push_str("end)");
+        }
+        Expr::LetFun {
+            name,
+            params,
+            ret_ty,
+            fun_body,
+            body,
+        } => {
+            indent(out, spaces);
+            let _ = write!(out, "let {}", sanitize_ident(name));
+            for (pname, pty) in params {
+                let _ = write!(out, " ({} : {})", sanitize_ident(pname), ty_rocq(pty));
+            }
+            if in_trap {
+                let _ = writeln!(out, " : WasmRes {} :=", ty_rocq(ret_ty));
+            } else {
+                let _ = writeln!(out, " : {} :=", ty_rocq(ret_ty));
+            }
+            write_expr(out, fun_body, effectful, in_trap, spaces + 2);
+            let _ = writeln!(out, " in");
+            write_expr(out, body, effectful, in_trap, spaces);
+        }
+        Expr::CallCont { cont, args } => {
+            indent(out, spaces);
+            let _ = write!(out, "({}", sanitize_ident(cont));
+            for arg in args {
+                out.push(' ');
+                write_arg(out, arg, effectful, in_trap);
+            }
             out.push(')');
         }
         Expr::StructNew {
@@ -183,7 +242,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             let _ = write!(out, "(mk_{}", sanitize_ident(struct_name));
             for field in fields {
                 out.push(' ');
-                write_arg(out, field, effectful);
+                write_arg(out, field, effectful, in_trap);
             }
             out.push(')');
         }
@@ -192,7 +251,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         } => {
             indent(out, spaces);
             let _ = write!(out, "({} ", sanitize_ident(field_name));
-            write_arg(out, target, effectful);
+            write_arg(out, target, effectful, in_trap);
             out.push(')');
         }
         Expr::Call { func, args } => {
@@ -203,7 +262,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             }
             for arg in args {
                 out.push(' ');
-                write_arg(out, arg, effectful);
+                write_arg(out, arg, effectful, in_trap);
             }
             out.push(')');
         }
@@ -212,7 +271,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
             let _ = write!(out, "({} eff", sanitize_ident(effect));
             for arg in args {
                 out.push(' ');
-                write_arg(out, arg, effectful);
+                write_arg(out, arg, effectful, in_trap);
             }
             out.push(')');
         }
@@ -225,7 +284,7 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         Expr::Ok(inner) => {
             indent(out, spaces);
             out.push_str("(Ok ");
-            write_arg(out, inner, effectful);
+            write_arg(out, inner, effectful, in_trap);
             out.push(')');
         }
         Expr::TryLet {
@@ -236,9 +295,9 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         } => {
             indent(out, spaces);
             out.push_str("(wasm_bind (");
-            write_expr(out, value, effectful, 0);
+            write_expr(out, value, effectful, in_trap, 0);
             let _ = writeln!(out, ") (fun {} : {} =>", sanitize_ident(name), ty_rocq(ty));
-            write_expr(out, body, effectful, spaces + 2);
+            write_expr(out, body, effectful, in_trap, spaces + 2);
             out.push_str("))");
         }
         Expr::Unit => {
@@ -260,18 +319,27 @@ fn write_int_lit(out: &mut String, width: IntWidth, value: i64) {
     }
 }
 
-fn write_arg(out: &mut String, expr: &Expr, effectful: &HashSet<&str>) {
+fn write_arg(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, in_trap: bool) {
     match expr {
-        Expr::Var(_) | Expr::Unit | Expr::IntLit { .. } => write_expr(out, expr, effectful, 0),
+        Expr::Var(_) | Expr::Unit | Expr::IntLit { .. } => {
+            write_expr(out, expr, effectful, in_trap, 0);
+        }
         _ => {
             out.push('(');
-            write_expr(out, expr, effectful, 0);
+            write_expr(out, expr, effectful, in_trap, 0);
             out.push(')');
         }
     }
 }
 
-fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &HashSet<&str>) {
+fn write_binop(
+    out: &mut String,
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    effectful: &HashSet<&str>,
+    in_trap: bool,
+) {
     let name = match op {
         BinOp::Add => "bv_add",
         BinOp::Sub => "bv_sub",
@@ -299,7 +367,7 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
         BinOp::GtU => "bv_gt_u",
         BinOp::GeU => "bv_ge_u",
     };
-    write_prefix_bin(out, name, lhs, rhs, effectful);
+    write_prefix_bin(out, name, lhs, rhs, effectful, in_trap);
 }
 
 fn write_prefix_bin(
@@ -308,10 +376,11 @@ fn write_prefix_bin(
     lhs: &Expr,
     rhs: &Expr,
     effectful: &HashSet<&str>,
+    in_trap: bool,
 ) {
     let _ = write!(out, "({name} ");
-    write_arg(out, lhs, effectful);
+    write_arg(out, lhs, effectful, in_trap);
     out.push(' ');
-    write_arg(out, rhs, effectful);
+    write_arg(out, rhs, effectful, in_trap);
     out.push(')');
 }
