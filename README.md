@@ -89,16 +89,16 @@ lean target/out/bank.lean
 
 Rather than silently approximating unsupported semantics, `src/lift.rs` returns `TranspileError::Unsupported` for anything outside its verified subset.
 
-| Category | Supported | Rejected (`TranspileError::Unsupported`) |
-| --- | --- | --- |
-| **Scalar types** | `i32`, `i64`, empty/single-value results | `f32`, `f64`, `v128`, multi-value returns |
-| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u` (`i32`/`i64`) | Rotates, bit-counts, conversions/extensions, floats |
-| **Comparisons** | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`) | — |
-| **Locals** | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries | Reading an outer local after it was mutated inside an `if`/`else` branch (`branch-local-mutation`) |
-| **Control flow** | `if`/`else`/`end`, `select`, `typed_select`, `nop`, `drop`, direct `call` | `loop`, `block`, `br`, `br_if`, `br_table`, `call_indirect`, `return` |
-| **WasmGC types** | Immutable `struct`, `struct.new`, `struct.get` | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
-| **Host boundary** | Function imports lifted to `Effects` | Non-function imports (memory, tables, globals) |
-| **Memory & globals** | None (pure value + WasmGC model) | Linear memory sections/loads/stores, global sections/ops |
+| Category                 | Supported                                                                                                          | Rejected (`TranspileError::Unsupported`)                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Scalar types**         | `i32`, `i64`, empty/single-value results                                                                           | `f32`, `f64`, `v128`, multi-value returns                                                                        |
+| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u` (`i32`/`i64`) | Rotates, bit-counts, conversions/extensions, floats                                                              |
+| **Comparisons**          | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`)                    | —                                                                                                                |
+| **Locals**               | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries                                                   | Reading an outer local after it was mutated inside an `if`/`else` branch (`branch-local-mutation`)               |
+| **Control flow**         | `if`/`else`/`end`, `select`, `typed_select`, `nop`, `drop`, direct `call`                                          | `loop`, `block`, `br`, `br_if`, `br_table`, `call_indirect`, `return`                                            |
+| **WasmGC types**         | Immutable `struct`, `struct.new`, `struct.get`                                                                     | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
+| **Host boundary**        | Function imports lifted to `Effects`                                                                               | Non-function imports (memory, tables, globals)                                                                   |
+| **Memory & globals**     | None (pure value + WasmGC model)                                                                                   | Linear memory sections/loads/stores, global sections/ops                                                         |
 
 ## Current Limitations & Trust Model
 
@@ -148,22 +148,3 @@ Key prototype limitations to keep in mind:
 - Document and test end-to-end recipes compiling real languages into `lambda`'s supported subset:
   - **WasmGC languages:** Kotlin, Dart, OCaml, MoonBit, Grain.
   - **Core Wasm languages:** strictly pure subsets of Rust, TypeScript/AssemblyScript, or C without linear memory allocation.
-
-## Project Layout
-
-- [Cargo.toml](Cargo.toml) — crate manifest and clippy lint settings
-- [src/lib.rs](src/lib.rs) — public library API
-- [src/main.rs](src/main.rs) — `lambda` CLI entrypoint
-- [src/error.rs](src/error.rs) — `TranspileError` enum
-- [src/ir.rs](src/ir.rs) — typed functional IR AST and `sanitize_ident`
-- [src/lift.rs](src/lift.rs) — Wasm/WAT validator, name pre-scanner, stack-to-ANF lifter, and transitive effect propagation
-- [src/emit/sexp.rs](src/emit/sexp.rs) — S-expression IR emitter
-- [src/emit/lean.rs](src/emit/lean.rs) — Lean 4 emitter
-- [src/emit/rocq.rs](src/emit/rocq.rs) — Rocq / Coq emitter
-- [rocq/WasmBV.v](rocq/WasmBV.v) — axiom-free fixed-width 32/64-bit WebAssembly bitvector library for Rocq/Coq
-- [examples/bank.wat](examples/bank.wat) — sample WasmGC banking module
-- [examples/bank_proof.v](examples/bank_proof.v) — verified Coq proofs for `examples/bank.wat`
-- [examples/bv_ops.wat](examples/bv_ops.wat) — sample fixed-width bitvector module
-- [examples/bv_proof.v](examples/bv_proof.v) — verified Coq proofs for `examples/bv_ops.wat`
-- [tests/transpile.rs](tests/transpile.rs) — integration tests
-- [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification
