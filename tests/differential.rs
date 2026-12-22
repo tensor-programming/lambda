@@ -146,13 +146,25 @@ const EDGE_I32: &[i32] = &[
     i32::MAX,
 ];
 
+const BANK_IMPORTS: &str = r#"{
+  db: {
+    load_account: (id) => {
+      if (id === 1n) return mkAccount(500n, 1);
+      if (id === 2n) return mkAccount(500n, 0);
+      if (id === 3n) return mkAccount(0n, 1);
+      return mkAccount(-10n, 1);
+    },
+    save_balance: (_id, _bal) => 1
+  }
+}"#;
+
 /// Runs a batch of calls against a compiled `.wasm` file in Node/V8.
-/// Each call entry is `(func_name, is_i64_args, args)`.
+/// Each call entry is `(func_name, args)`; imports are a JavaScript expression.
 fn run_node_batch(
     dir: &TempDir,
     wat_src: &str,
     calls: &[(&str, Vec<Value>)],
-    bank_mode: bool,
+    imports: &str,
 ) -> Vec<Outcome> {
     let wasm_bytes = wat::parse_str(wat_src).expect("parse wat for v8");
     let wasm_path = dir.0.join("mod.wasm");
@@ -224,21 +236,6 @@ const out = calls.map(c => {{
 }});
 process.stdout.write(JSON.stringify(out));
 "#,
-        imports = if bank_mode {
-            r#"{
-  db: {
-    load_account: (id) => {
-      if (id === 1n) return mkAccount(500n, 1);
-      if (id === 2n) return mkAccount(500n, 0);
-      if (id === 3n) return mkAccount(0n, 1);
-      return mkAccount(-10n, 1);
-    },
-    save_balance: (_id, _bal) => 1
-  }
-}"#
-        } else {
-            "{}"
-        },
     );
 
     let script_path = dir.0.join("run.js");
@@ -382,7 +379,7 @@ fn differential_bv_ops_v8_ir_and_rocq() {
         }
     }
 
-    let v8_out = run_node_batch(&dir, BV_OPS_WAT, &calls, false);
+    let v8_out = run_node_batch(&dir, BV_OPS_WAT, &calls, "{}");
     let mut coq_checks = Vec::new();
 
     for (i, ((func, args), v8)) in calls.iter().zip(&v8_out).enumerate() {
@@ -455,7 +452,7 @@ fn differential_traps_and_conv_v8_ir_and_rocq() {
         }
     }
 
-    let v8_out = run_node_batch(&dir, TRAPS_AND_CONV_WAT, &calls, false);
+    let v8_out = run_node_batch(&dir, TRAPS_AND_CONV_WAT, &calls, "{}");
     let mut coq_checks = Vec::new();
 
     for (i, ((func, args), v8)) in calls.iter().zip(&v8_out).enumerate() {
@@ -519,7 +516,7 @@ fn differential_control_flow_v8_ir_and_rocq() {
         calls.push(("safe_div_early_return", vec![Value::I32(a), Value::I32(b)]));
     }
 
-    let v8_out = run_node_batch(&dir, CONTROL_FLOW_WAT, &calls, false);
+    let v8_out = run_node_batch(&dir, CONTROL_FLOW_WAT, &calls, "{}");
     let mut coq_checks = Vec::new();
 
     for (i, ((func, args), v8)) in calls.iter().zip(&v8_out).enumerate() {
@@ -597,7 +594,7 @@ fn differential_bank_wasmgc_and_effects_v8_ir_and_rocq() {
         calls.push(("withdraw", vec![Value::I64(id), Value::I64(amt)]));
     }
 
-    let v8_out = run_node_batch(&dir, &bank_with_ctor, &calls, true);
+    let v8_out = run_node_batch(&dir, &bank_with_ctor, &calls, BANK_IMPORTS);
     let mut mock_eff = |eff: &str, args: &[Value]| -> Result<Value, EvalError> {
         match eff {
             "load_account" => {
@@ -698,7 +695,7 @@ fn differential_loops_and_recursion_v8_ir_and_rocq() {
         ("is_odd", vec![Value::I32(7)]),
     ];
 
-    let v8_out = run_node_batch(&dir, LOOPS_WAT, &calls, false);
+    let v8_out = run_node_batch(&dir, LOOPS_WAT, &calls, "{}");
     let mut coq_checks = Vec::new();
 
     for ((func, args), v8) in calls.iter().zip(&v8_out) {
@@ -775,7 +772,7 @@ fn differential_phase3_types_v8_ir_and_rocq() {
         ),
     ];
 
-    let v8_out = run_node_batch(&dir, PHASE3_TYPES_WAT, &calls, false);
+    let v8_out = run_node_batch(&dir, PHASE3_TYPES_WAT, &calls, "{}");
     let mut coq_checks = Vec::new();
 
     for ((func, args), v8) in calls.iter().zip(&v8_out) {
@@ -990,4 +987,118 @@ process.stdout.write(JSON.stringify(out));
         },
     );
     run_coq_checks(&dir, "stateful_bank", &generated, &coq_checks);
+}
+
+/// All probes take 7 as input. Check the concrete Wasm result as well as both
+/// translations: agreement between the evaluator and Rocq alone is not enough.
+fn check_i32_probe(body: &str, expected: Outcome) {
+    let wat = format!(r#"(module (func (export "probe") (param $t_0 i32) (result i32) {body}))"#);
+    check_i32_module(&wat, expected);
+}
+
+fn check_i32_module(wat: &str, expected: Outcome) {
+    let dir = TempDir::new("diff_stack");
+    let args = vec![Value::I32(7)];
+    let v8 = run_node_batch(&dir, wat, &[("probe", args.clone())], "{}");
+    assert_eq!(v8, [expected]);
+    let module = lift_wat(wat).unwrap();
+    assert_eq!(Outcome::from(eval_pure(&module, "probe", &args)), expected);
+    let call = "probe (i32_of_Z 7)";
+    let check = if module.functions[0].can_trap {
+        coq_expect_res_i32(call, expected)
+    } else {
+        coq_expect_pure_i32(call, expected)
+    };
+    run_coq_checks(&dir, "stack_probe", &emit_rocq(&module), &[check]);
+}
+
+#[test]
+fn differential_select_evaluates_both_operands() {
+    check_i32_probe(
+        "local.get 0 i32.const 1 i32.const 0 i32.div_s i32.const 1 select",
+        Outcome::Trap(EvalTrap::DivByZero),
+    );
+    check_i32_probe(
+        "i32.const 1 i32.const 0 i32.rem_u local.get 0 i32.const 0 select (result i32)",
+        Outcome::Trap(EvalTrap::DivByZero),
+    );
+    // Unlike select, a real if must not evaluate the untaken arm.
+    check_i32_probe(
+        "local.get 0 if (result i32) local.get 0 else i32.const 1 i32.const 0 i32.div_s end",
+        Outcome::I32(7),
+    );
+    check_i32_probe(
+        "local.get 0 if i32.const 1 i32.const 0 i32.div_s drop end local.get 0",
+        Outcome::Trap(EvalTrap::DivByZero),
+    );
+}
+
+#[test]
+fn differential_discarded_stack_values_still_trap() {
+    for exit in ["local.get 0 return", "local.get 0 br 0", "unreachable"] {
+        check_i32_probe(
+            &format!("i32.const 1 i32.const 0 i32.div_s {exit}"),
+            Outcome::Trap(EvalTrap::DivByZero),
+        );
+    }
+}
+
+#[test]
+fn differential_local_binding_does_not_capture_a_parameter() {
+    check_i32_probe(
+        "(local $t i32) local.get $t_0 i32.const 1 i32.add local.set $t local.get $t_0 local.get $t i32.add",
+        Outcome::I32(15),
+    );
+    // Dropping a tee's stack copy must not rename the live local.
+    check_i32_probe(
+        "(local $t i32) local.get 0 i32.const 1 i32.add local.tee $t drop local.get $t",
+        Outcome::I32(8),
+    );
+    // The later trap pass also creates a binder to unwrap the nullable ref.
+    check_i32_module(
+        r#"(module (type $Item (struct (field $n i32)))
+            (func (export "probe") (param $_try_0 i32) (result i32) (local $x (ref null $Item))
+              local.get 0 struct.new $Item local.set $x
+              local.get $x struct.get $Item $n local.get $_try_0 i32.add))"#,
+        Outcome::I32(14),
+    );
+}
+
+#[test]
+fn differential_internal_and_imported_calls_keep_wasm_order() {
+    let wat = r#"(module
+        (import "host" "first" (func $first (result i32)))
+        (import "host" "second" (func $second (result i32)))
+        (func $helper (result i32) call $first)
+        (func (export "probe") (result i32) call $helper call $second i32.sub))"#;
+    let dir = TempDir::new("diff_call_order");
+    let imports = r#"(() => {
+        let n = 0;
+        return {host: {first: () => ++n, second: () => ++n}};
+    })()"#;
+    let v8 = run_node_batch(&dir, wat, &[("probe", vec![])], imports);
+    assert_eq!(v8, [Outcome::I32(-1)]);
+    let module = lift_wat(wat).unwrap();
+    let mut trace = Vec::new();
+    let result = eval_with_effects(&module, "probe", &[], &mut |name, _| {
+        trace.push(name.to_owned());
+        Ok(Value::I32(trace.len() as i32))
+    });
+    assert_eq!(trace, ["first", "second"]);
+    assert_eq!(Outcome::from(result), v8[0]);
+
+    let generated = emit_rocq_with_options(
+        &module,
+        RocqOptions {
+            standalone: false,
+            effects: EffectEncoding::Stateful,
+        },
+    );
+    // Record the call sequence in the decimal digits of the state.
+    let check = "let eff : Effects (Z * Z) := mk_Effects
+        (fun '(n, s) => (i32_of_Z (n + 1), (n + 1, s * 10 + 1)))
+        (fun '(n, s) => (i32_of_Z (n + 1), (n + 1, s * 10 + 2))) in
+        let '(r, (n, s)) := probe eff (0, 0) in
+        andb (Z.eqb (bv_signed r) (-1)) (andb (Z.eqb n 2) (Z.eqb s 12))";
+    run_coq_checks(&dir, "call_order", &generated, &[check.to_string()]);
 }

@@ -74,7 +74,13 @@ fn emits_sexp_lean_and_rocq_outputs() {
     assert!(rocq.contains("bv_and"));
     assert!(rocq.contains("bv_ge_s"));
     assert!(rocq.contains("(i64_of_Z (-1))"));
-    assert!(rocq.contains("let _res_2 : WasmI32 :="), "dropped effect result should be prefixed with _");
+    assert!(
+        rocq.lines().any(|line| {
+            line.trim_start().starts_with("let _res_")
+                && line.contains(": WasmI32 := (save_balance eff ")
+        }),
+        "dropped save_balance result should be prefixed with _"
+    );
 }
 
 #[test]
