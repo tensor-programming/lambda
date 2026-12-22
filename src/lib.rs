@@ -1,7 +1,9 @@
-//! `lambda`: prototype WebAssembly (Core + WasmGC) to strongly-typed functional IR transpiler.
+//! `lambda`: prototype WebAssembly (Core + `WasmGC`) to strongly-typed functional IR transpiler.
 //!
-//! Lifts pure and explicitly-effectful Wasm/WasmGC modules into a small, strongly-typed,
+//! Lifts pure and explicitly-effectful Wasm/`WasmGC` modules into a small, strongly-typed,
 //! Lisp-like functional IR and emits Lean 4 and Rocq (Coq) definitions for formal verification.
+
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 pub mod check;
 pub mod contracts;

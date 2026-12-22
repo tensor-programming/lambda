@@ -1,7 +1,8 @@
 //! Rocq (Coq) code emitter for the strongly-typed functional IR.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::str::FromStr;
 
 use crate::ir::{
     BinOp, Expr, FuncDef, IntWidth, Module, StructDef, TrapKind, Ty, UnOp, VariantDef,
@@ -19,6 +20,29 @@ pub enum EffectEncoding {
     Stateless,
     /// Stateful `Effects (S : Type)` record returning `StateM S A` / `StateResM S A`.
     Stateful,
+}
+
+impl fmt::Display for EffectEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stateless => f.write_str("stateless"),
+            Self::Stateful => f.write_str("stateful"),
+        }
+    }
+}
+
+impl FromStr for EffectEncoding {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "stateless" => Ok(Self::Stateless),
+            "stateful" => Ok(Self::Stateful),
+            other => Err(format!(
+                "unknown --effects mode '{other}' (expected stateless|stateful)"
+            )),
+        }
+    }
 }
 
 /// Options controlling Rocq/Coq code generation.
@@ -256,8 +280,10 @@ fn emit_effects_and_contracts(
         let _ = writeln!(out);
     }
 
-    let contracted: Vec<&crate::ir::EffectDecl> =
-        effects.iter().filter(|e| e.contract.is_some()).collect();
+    let contracted: Vec<(&crate::ir::EffectDecl, &crate::ir::EffectContract)> = effects
+        .iter()
+        .filter_map(|e| e.contract.as_ref().map(|c| (e, c)))
+        .collect();
     if contracted.is_empty() {
         return;
     }
@@ -273,8 +299,7 @@ fn emit_effects_and_contracts(
             "Record EffectsContract (eff : Effects) : Prop := mk_EffectsContract {{"
         );
     }
-    for eff in &contracted {
-        let contract = eff.contract.as_ref().unwrap();
+    for &(eff, contract) in &contracted {
         let ename = sanitize_ident(&eff.name);
         let _ = write!(out, "  {ename}_spec : ");
         let mut binders = Vec::new();
@@ -591,8 +616,10 @@ fn tarjan_sccs(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
                 if self.indices[w].is_none() {
                     self.strongconnect(w);
                     self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
-                } else if self.on_stack[w] {
-                    self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap());
+                } else if self.on_stack[w]
+                    && let Some(w_idx) = self.indices[w]
+                {
+                    self.lowlink[v] = self.lowlink[v].min(w_idx);
                 }
             }
 

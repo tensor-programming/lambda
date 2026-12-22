@@ -9,9 +9,27 @@ thiserror = "2"
 wasmparser = "0.221"
 wat = "1"
 
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
 [lints.clippy]
-correctness = "deny"
-suspicious = "warn"
-style = "warn"
-complexity = "warn"
-perf = "warn"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# Selective pedantic lints (see rust-skills: lint-pedantic-selective)
+cast_lossless = "warn"
+doc_markdown = "warn"
+match_same_arms = "warn"
+match_wildcard_for_single_variants = "warn"
+needless_pass_by_value = "warn"
+semicolon_if_nothing_returned = "warn"
+unused_self = "warn"
+wildcard_imports = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

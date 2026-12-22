@@ -224,7 +224,7 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
 
     let mut functions = Vec::with_capacity(code_bodies.len());
     for (body, func_idx) in code_bodies
-        .into_iter()
+        .iter()
         .zip(ctx.local_func_indices.iter().copied())
     {
         let func = lift_function(func_idx, body, &ctx)?;
@@ -666,9 +666,9 @@ impl ModuleContext {
                     ))),
                 }
             }
-            other => Err(TranspileError::Unsupported {
+            HeapType::Abstract { .. } => Err(TranspileError::Unsupported {
                 feature: "ref-type",
-                detail: format!("{other:?}"),
+                detail: format!("{hty:?}"),
             }),
         }
     }
@@ -883,16 +883,18 @@ enum OpenBlock<'a> {
 impl<'a> OpenBlock<'a> {
     fn current_stmts_mut(&mut self) -> &mut Vec<Stmt<'a>> {
         match self {
-            Self::Func { stmts } | Self::Block { stmts, .. } | Self::Loop { stmts, .. } => stmts,
+            Self::Func { stmts }
+            | Self::Block { stmts, .. }
+            | Self::Loop { stmts, .. }
+            | Self::If {
+                else_stmts: Some(stmts),
+                ..
+            } => stmts,
             Self::If {
                 then_stmts,
                 else_stmts: None,
                 ..
             } => then_stmts,
-            Self::If {
-                else_stmts: Some(stmts),
-                ..
-            } => stmts,
         }
     }
 }
@@ -1010,8 +1012,8 @@ fn parse_stmts<'a>(
 fn stmts_have_branch(stmts: &[Stmt<'_>]) -> bool {
     for stmt in stmts {
         match stmt {
-            Stmt::BrTable { .. } => return true,
-            Stmt::Op(
+            Stmt::BrTable { .. }
+            | Stmt::Op(
                 Operator::Br { .. }
                 | Operator::BrIf { .. }
                 | Operator::BrOnNull { .. }
@@ -1168,7 +1170,7 @@ fn fold_bindings(bindings: Vec<(String, Ty, Expr)>, tail: Expr) -> Expr {
 
 fn lift_function(
     func_idx: u32,
-    body: wasmparser::FunctionBody<'_>,
+    body: &wasmparser::FunctionBody<'_>,
     ctx: &ModuleContext,
 ) -> Result<FuncDef, TranspileError> {
     let entry = ctx
@@ -1214,7 +1216,7 @@ fn lift_function(
         }
     }
 
-    let stmts = parse_stmts(&body, ctx)?;
+    let stmts = parse_stmts(body, ctx)?;
     let mut lifter = FuncLifter {
         func_idx,
         func_ret_ty: entry.sig.result.clone(),
@@ -1743,7 +1745,10 @@ impl FuncLifter<'_> {
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "block lifting threads continuation targets, fallthrough, and liveness sets"
+    )]
     fn lift_block(
         &mut self,
         result_ty: &Ty,
@@ -1810,7 +1815,10 @@ impl FuncLifter<'_> {
         Ok(fold_bindings(pre_binds, expr))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "loop lifting threads continuation targets, fallthrough, and liveness sets"
+    )]
     fn lift_loop(
         &mut self,
         result_ty: &Ty,
@@ -1922,7 +1930,10 @@ impl FuncLifter<'_> {
         Ok(fold_bindings(pre_binds, expr))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CPS if-lifting threads condition, branches, continuation targets, and liveness sets"
+    )]
     fn lift_if_cps(
         &mut self,
         cond: Expr,
@@ -3657,7 +3668,14 @@ impl TrapLowerCtx<'_> {
 
     fn lower_pure(&mut self, expr: Expr, binds: &mut Vec<(String, Ty, Expr)>) -> Expr {
         match expr {
-            Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::None { .. } => expr,
+            Expr::IntLit { .. }
+            | Expr::Var(_)
+            | Expr::Unit
+            | Expr::None { .. }
+            | Expr::TryLet { .. }
+            | Expr::LetFun { .. }
+            | Expr::LetFix { .. }
+            | Expr::Switch { .. } => expr,
             Expr::BinOp {
                 op,
                 width,
@@ -3979,10 +3997,6 @@ impl TrapLowerCtx<'_> {
                 Expr::Var(name)
             }
             Expr::Ok(inner) => self.lower_pure(*inner, binds),
-            Expr::TryLet { .. }
-            | Expr::LetFun { .. }
-            | Expr::LetFix { .. }
-            | Expr::Switch { .. } => expr,
         }
     }
 }

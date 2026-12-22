@@ -1,3 +1,5 @@
+//! Integration tests for lifting, WIT parsing, effect contracts, and code emission.
+
 use lambda::{
     EffectEncoding, RocqOptions, TranspileError, apply_contracts, emit_lean, emit_rocq,
     emit_rocq_standalone, emit_rocq_with_options, emit_sexp, lift_wat, merge_wit, parse_wit,

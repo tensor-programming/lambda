@@ -1,7 +1,12 @@
+//! CLI frontend for the `lambda` WebAssembly (`Core` + `WasmGC`) transpiler.
+
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use lambda::{
     EffectEncoding, RocqOptions, apply_contracts, emit_lean, emit_rocq_with_options, emit_sexp,
@@ -13,6 +18,22 @@ enum Target {
     Lean,
     Rocq,
     All,
+}
+
+impl FromStr for Target {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "sexp" => Ok(Self::Sexp),
+            "lean" => Ok(Self::Lean),
+            "rocq" | "coq" => Ok(Self::Rocq),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "unknown target '{other}' (expected sexp|lean|rocq|all)"
+            )),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -49,17 +70,7 @@ fn run() -> Result<(), String> {
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing value for --target".to_string())?;
-                target = match value.as_str() {
-                    "sexp" => Target::Sexp,
-                    "lean" => Target::Lean,
-                    "rocq" | "coq" => Target::Rocq,
-                    "all" => Target::All,
-                    other => {
-                        return Err(format!(
-                            "unknown target '{other}' (expected sexp|lean|rocq|all)"
-                        ));
-                    }
-                };
+                target = value.parse()?;
             }
             "--wit" => {
                 i += 1;
@@ -80,15 +91,7 @@ fn run() -> Result<(), String> {
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing value for --effects".to_string())?;
-                effect_encoding = match value.as_str() {
-                    "stateless" => EffectEncoding::Stateless,
-                    "stateful" => EffectEncoding::Stateful,
-                    other => {
-                        return Err(format!(
-                            "unknown --effects mode '{other}' (expected stateless|stateful)"
-                        ));
-                    }
-                };
+                effect_encoding = value.parse()?;
             }
             "-o" | "--out-dir" => {
                 i += 1;

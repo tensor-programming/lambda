@@ -1,0 +1,2 @@
+# Proper-noun technical acronyms allowed unbackticked in rustdoc (`clippy::doc_markdown`).
+doc-valid-idents = ["WasmGC", ".."]
