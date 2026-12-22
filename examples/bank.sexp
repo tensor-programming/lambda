@@ -11,7 +11,7 @@
         (call can_withdraw res_0 amt)
         (let (new_bal_1 i64)
           (i64.sub (struct.get Account.balance res_0) amt)
-          (let (res_2 i32)
+          (let (_res_2 i32)
             (effect-call save_balance acct_id new_bal_1)
             new_bal_1))
         (i64.const -1))))

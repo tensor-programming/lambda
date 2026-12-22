@@ -28,7 +28,7 @@ def withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :=
   let res_0 : Account := (eff.load_account acct_id)
   if wasmTruth ((can_withdraw res_0 amt)) then
     let new_bal_1 : WasmI64 := ((res_0).balance - amt)
-    let res_2 : WasmI32 := (eff.save_balance acct_id new_bal_1)
+    let _res_2 : WasmI32 := (eff.save_balance acct_id new_bal_1)
     new_bal_1
   else
     (-1)
