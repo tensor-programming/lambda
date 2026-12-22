@@ -81,14 +81,24 @@ pub enum BinOp {
     Mul,
     /// Signed truncating division.
     DivS,
+    /// Unsigned division.
+    DivU,
     /// Signed truncating remainder.
     RemS,
+    /// Unsigned remainder.
+    RemU,
     /// Bitwise AND.
     And,
     /// Bitwise OR.
     Or,
     /// Bitwise XOR.
     Xor,
+    /// Shift left (shift count modulo bit width).
+    Shl,
+    /// Arithmetic (signed) shift right (shift count modulo bit width).
+    ShrS,
+    /// Logical (unsigned) shift right (shift count modulo bit width).
+    ShrU,
     /// Equality comparison (`0` or `1`).
     Eq,
     /// Inequality comparison (`0` or `1`).
@@ -101,6 +111,14 @@ pub enum BinOp {
     GtS,
     /// Signed greater-than-or-equal comparison (`0` or `1`).
     GeS,
+    /// Unsigned less-than comparison (`0` or `1`).
+    LtU,
+    /// Unsigned less-than-or-equal comparison (`0` or `1`).
+    LeU,
+    /// Unsigned greater-than comparison (`0` or `1`).
+    GtU,
+    /// Unsigned greater-than-or-equal comparison (`0` or `1`).
+    GeU,
 }
 
 impl BinOp {
@@ -109,7 +127,16 @@ impl BinOp {
     pub const fn is_comparison(self) -> bool {
         matches!(
             self,
-            Self::Eq | Self::Ne | Self::LtS | Self::LeS | Self::GtS | Self::GeS
+            Self::Eq
+                | Self::Ne
+                | Self::LtS
+                | Self::LeS
+                | Self::GtS
+                | Self::GeS
+                | Self::LtU
+                | Self::LeU
+                | Self::GtU
+                | Self::GeU
         )
     }
 

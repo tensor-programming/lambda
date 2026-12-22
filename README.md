@@ -43,13 +43,22 @@ cargo run -- examples/bank.wat --target all -o target/out
 Supported CLI options:
 
 - `--target sexp|lean|rocq|all` (also accepts `coq` as an alias for `rocq`; defaults to `all`)
-- `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`; omits to print to stdout)
+- `-o` / `--out-dir <dir>` (writes `<stem>.sexp`, `<stem>.lean`, `<stem>.v`, plus `WasmBV.v` when emitting Rocq; omits to print to stdout)
 
-Verify the generated **Rocq / Coq** module and formal proofs:
+Verify the generated **Rocq / Coq** modules and formal proofs:
 
 ```sh
+coqc -Q target/out "" target/out/WasmBV.v
 coqc -Q target/out "" target/out/bank.v
 coqc -Q target/out "" examples/bank_proof.v
+```
+
+You can also run the fixed-width bitvector examples:
+
+```sh
+cargo run -- examples/bv_ops.wat --target rocq -o target/out
+coqc -Q target/out "" target/out/bv_ops.v
+coqc -Q target/out "" examples/bv_proof.v
 ```
 
 Verify the generated **Lean 4** module:
@@ -68,11 +77,13 @@ lean target/out/bank.lean
 4. **Effectful workflow:** `$withdraw` calls `$load_account` and `$save_balance`, so it receives `(eff : Effects)` as its first parameter. Any internal function that transitively calls an effectful function also receives `(eff : Effects)`.
 5. **Identifiers preserved 1-to-1:** A pre-pass reads the Wasm `name` custom section so type, field, function, and local names survive into the IR, Lean 4, and Rocq/Coq outputs.
 
-[examples/bank_proof.v](examples/bank_proof.v) verifies three theorems over the generated `target/out/bank.v`:
+[examples/bank_proof.v](examples/bank_proof.v) verifies three theorems over the generated `target/out/bank.v` using exact 32-bit and 64-bit two's-complement bitvectors (`WasmBV`):
 
-- `can_withdraw_spec`: `can_withdraw acct amt = 1 <-> active acct <> 0 /\ amt > 0 /\ balance acct >= amt`
-- `withdraw_inactive_fails`: for any `eff : Effects`, inactive accounts always return `-1`
-- `withdraw_nonnegative_when_allowed`: for any `eff : Effects`, allowed withdrawals return a non-negative balance
+- `can_withdraw_spec`: `can_withdraw acct amt = i32_of_Z 1 <-> bv_unsigned (active acct) <> 0 /\ bv_signed amt > 0 /\ bv_signed (balance acct) >= bv_signed amt`
+- `withdraw_inactive_fails`: for any `eff : Effects`, inactive accounts always return `i64_of_Z (-1)`
+- `withdraw_nonnegative_when_allowed`: for any `eff : Effects`, allowed withdrawals return a non-negative signed 64-bit balance (no underflow/overflow)
+
+[examples/bv_ops.wat](examples/bv_ops.wat) and [examples/bv_proof.v](examples/bv_proof.v) demonstrate wrapping 32-bit addition (`INT_MAX + 1 = INT_MIN`, `-1 + 1 = 0`), unsigned comparison (`0 <u -1`), and signed vs. unsigned right shifts (`-1 >>s 1 = -1`, `-1 >>u 1 = INT_MAX`).
 
 ## Supported Subset & Fail-Closed Design
 
@@ -81,8 +92,8 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 | Category | Supported | Rejected (`TranspileError::Unsupported`) |
 | --- | --- | --- |
 | **Scalar types** | `i32`, `i64`, empty/single-value results | `f32`, `f64`, `v128`, multi-value returns |
-| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `rem_s`, `and`, `or`, `xor` (`i32`/`i64`) | Unsigned ops (`div_u`, `rem_u`), shifts/rotates, bit-counts, floats |
-| **Comparisons** | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `eqz` (`i32`/`i64`) | Unsigned comparisons (`lt_u`, `le_u`, `gt_u`, `ge_u`) |
+| **Arithmetic / bitwise** | `add`, `sub`, `mul`, `div_s`, `div_u`, `rem_s`, `rem_u`, `and`, `or`, `xor`, `shl`, `shr_s`, `shr_u` (`i32`/`i64`) | Rotates, bit-counts, conversions/extensions, floats |
+| **Comparisons** | `eq`, `ne`, `lt_s`, `le_s`, `gt_s`, `ge_s`, `lt_u`, `le_u`, `gt_u`, `ge_u`, `eqz` (`i32`/`i64`) | — |
 | **Locals** | `local.get`, `local.set`, `local.tee`, branch-scoped temporaries | Reading an outer local after it was mutated inside an `if`/`else` branch (`branch-local-mutation`) |
 | **Control flow** | `if`/`else`/`end`, `select`, `typed_select`, `nop`, `drop`, direct `call` | `loop`, `block`, `br`, `br_if`, `br_table`, `call_indirect`, `return` |
 | **WasmGC types** | Immutable `struct`, `struct.new`, `struct.get` | Mutable struct fields (`struct.set`), packed fields (`i8`/`i16`), `array`, continuations, untyped/rec-group refs |
@@ -95,19 +106,20 @@ Rather than silently approximating unsupported semantics, `src/lift.rs` returns 
 
 Key prototype limitations to keep in mind:
 
-- **Unbounded integers instead of fixed-width bitvectors:** Both `WasmI32` and `WasmI64` are currently modeled as unbounded `Int` (Lean 4) and `Z` (Rocq/Coq). Overflow-sensitive properties (two's-complement wrap-around, `INT_MIN / -1`, shifts) are **not** yet exact.
-- **Lean bitwise helper approximation:** In `src/emit/lean.rs`, `wasmAnd`, `wasmOr`, and `wasmXor` operate via `Int.toNat`, which is exact for non-negative integers and `0`/`1` boolean flags, not negative signed integers. Rocq/Coq uses `Z.land`/`Z.lor`/`Z.lxor` directly.
+- **Fixed-width bitvectors in Rocq, unbounded `Int` in Lean:** Rocq/Coq now models `WasmI32` and `WasmI64` as exact modular bitvectors (`bv 32`, `bv 64`) via [rocq/WasmBV.v](rocq/WasmBV.v). Lean 4 is still on unbounded `Int` (including the `Int.toNat` approximation in `wasmAnd`/`wasmOr`/`wasmXor`) and has not yet been migrated to `BitVec 32` / `BitVec 64`.
 - **No trap modeling:** Signed division/remainder by zero and `INT_MIN / -1` traps are not modeled in a partiality/error monad (`Option` / `Except`).
 - **Stateless `Effects` record:** Imported effects are modeled as pure functions (`eff.load_account id`). They do not yet capture sequencing over shared mutable external state (for example, calling `load_account` a second time after `save_balance` will return the same value for the same `eff`).
 - **Conditional guarantees:** Proofs over effectful functions hold *assuming* the real host implementations satisfy whatever contracts or preconditions you assume in your proof.
-- **Lean output verification:** `target/out/bank.v` and `examples/bank_proof.v` have been verified with `coqc` (Coq 8.20.1). `target/out/bank.lean` has not yet been typechecked with `lean` in the prototype environment.
+- **Lean output verification:** `target/out/bank.v`, `target/out/bv_ops.v`, `examples/bank_proof.v`, and `examples/bv_proof.v` have been verified with `coqc` (Coq 8.20.1). `target/out/bank.lean` compiled in the Lean playground with no errors.
 
 ## Next Steps & Things Still Required
 
 ### Phase 1: Exact Wasm Semantics
-- Replace unbounded `Int`/`Z` with fixed-width `BitVec 32` / `BitVec 64` in Lean 4 and modular `Z` wrappers (or a bitvector library) in Rocq/Coq so overflow and two's-complement bitwise operations match the Wasm spec exactly.
-- Add unsigned arithmetic/comparisons (`div_u`, `rem_u`, `lt_u`, `le_u`, `gt_u`, `ge_u`), shifts (`shl`, `shr_s`, `shr_u`), rotates (`rotl`, `rotr`), conversions/extensions (`i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`), and bit-count instructions.
-- Model Wasm traps (division by zero, integer overflow on `div_s`) explicitly using an `Option` or `Except Trap` monad rather than total fallback values.
+- [x] Replace unbounded `Z` in Rocq/Coq with fixed-width bitvectors (`bv 32` / `bv 64` in [rocq/WasmBV.v](rocq/WasmBV.v)).
+- [x] Add unsigned arithmetic/comparisons (`div_u`, `rem_u`, `lt_u`, `le_u`, `gt_u`, `ge_u`) and shifts (`shl`, `shr_s`, `shr_u`).
+- [ ] Replace unbounded `Int` in Lean 4 with fixed-width `BitVec 32` / `BitVec 64`.
+- [ ] Add rotates (`rotl`, `rotr`), conversions/extensions (`i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`), and bit-count instructions.
+- [ ] Model Wasm traps (division by zero, integer overflow on `div_s`) explicitly using an `Option` or `Except Trap` monad rather than total fallback values.
 
 ### Phase 2: Control Flow & Termination
 - Support structured `block`, `br`, `br_if`, `br_table`, and early `return` by lowering them to nested `match`/exception-style control flow or continuation-passing form.
@@ -148,7 +160,10 @@ Key prototype limitations to keep in mind:
 - [src/emit/sexp.rs](src/emit/sexp.rs) — S-expression IR emitter
 - [src/emit/lean.rs](src/emit/lean.rs) — Lean 4 emitter
 - [src/emit/rocq.rs](src/emit/rocq.rs) — Rocq / Coq emitter
+- [rocq/WasmBV.v](rocq/WasmBV.v) — axiom-free fixed-width 32/64-bit WebAssembly bitvector library for Rocq/Coq
 - [examples/bank.wat](examples/bank.wat) — sample WasmGC banking module
 - [examples/bank_proof.v](examples/bank_proof.v) — verified Coq proofs for `examples/bank.wat`
+- [examples/bv_ops.wat](examples/bv_ops.wat) — sample fixed-width bitvector module
+- [examples/bv_proof.v](examples/bv_proof.v) — verified Coq proofs for `examples/bv_ops.wat`
 - [tests/transpile.rs](tests/transpile.rs) — integration tests
 - [docs/IR_SPEC.md](docs/IR_SPEC.md) — IR grammar and lowering specification

@@ -100,6 +100,7 @@ fn run() -> Result<(), String> {
                 write_file(&dir, stem, "lean", &emit_lean(&module))?;
             }
             if matches!(t, Target::Rocq | Target::All) {
+                write_file(&dir, "WasmBV", "v", lambda::emit::rocq::ROCQ_PRELUDE)?;
                 write_file(&dir, stem, "v", &emit_rocq(&module))?;
             }
         }

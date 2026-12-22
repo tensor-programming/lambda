@@ -1,6 +1,7 @@
 use lambda::{TranspileError, emit_lean, emit_rocq, emit_sexp, lift_wat};
 
 const BANK_WAT: &str = include_str!("../examples/bank.wat");
+const BV_OPS_WAT: &str = include_str!("../examples/bv_ops.wat");
 
 #[test]
 fn lifts_bank_wasmgc_module_and_propagates_effects() {
@@ -50,10 +51,15 @@ fn emits_sexp_lean_and_rocq_outputs() {
     assert!(lean.contains("def withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :="));
 
     let rocq = emit_rocq(&module);
+    assert!(rocq.contains("Require Import WasmBV."));
     assert!(rocq.contains("Record Account := mk_Account {"));
     assert!(rocq.contains("Record Effects := mk_Effects {"));
     assert!(rocq.contains("Definition can_withdraw (acct : Account) (amt : WasmI64) : WasmI32 :="));
     assert!(rocq.contains("Definition withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :="));
+    assert!(rocq.contains("bv_and"));
+    assert!(rocq.contains("bv_ge_s"));
+    assert!(rocq.contains("(i64_of_Z (-1))"));
+    assert!(rocq.contains("let _res_2 : WasmI32 :="), "dropped effect result should be prefixed with _");
 }
 
 #[test]
@@ -89,7 +95,24 @@ fn lifts_pure_scalars_locals_select_and_if() {
 
     let rocq = emit_rocq(&module);
     assert!(rocq.contains("Definition clamp_min"));
-    assert!(rocq.contains("Z.geb"));
+    assert!(rocq.contains("bv_ge_s"));
+}
+
+#[test]
+fn lifts_bitvec_unsigned_and_shift_ops() {
+    let module = lift_wat(BV_OPS_WAT).expect("bv_ops.wat should lift cleanly");
+    assert_eq!(module.functions.len(), 4);
+
+    let rocq = emit_rocq(&module);
+    assert!(rocq.contains("bv_add"));
+    assert!(rocq.contains("bv_lt_u"));
+    assert!(rocq.contains("bv_shr_s"));
+    assert!(rocq.contains("bv_shr_u"));
+
+    let sexp = emit_sexp(&module);
+    assert!(sexp.contains("i32.lt_u"));
+    assert!(sexp.contains("i32.shr_s"));
+    assert!(sexp.contains("i32.shr_u"));
 }
 
 #[test]

@@ -517,7 +517,14 @@ fn lift_function(
             Operator::Drop => {
                 let frame = current_frame_mut(&mut frames)?;
                 let (expr, ty) = pop_stack(frame)?;
-                if !is_trivial(&expr) {
+                if let Expr::Var(ref name) = expr {
+                    if let Some(last) = frame.bindings.last_mut()
+                        && last.0 == *name
+                        && !last.0.starts_with('_')
+                    {
+                        last.0 = format!("_{name}");
+                    }
+                } else if !is_trivial(&expr) {
                     let name = next_fresh("_drop");
                     frame.bindings.push((name, ty, expr));
                 }
@@ -610,32 +617,50 @@ fn lift_function(
             Operator::I32Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I32)?,
             Operator::I32Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I32)?,
             Operator::I32DivS => push_binop(&mut frames, BinOp::DivS, IntWidth::I32)?,
+            Operator::I32DivU => push_binop(&mut frames, BinOp::DivU, IntWidth::I32)?,
             Operator::I32RemS => push_binop(&mut frames, BinOp::RemS, IntWidth::I32)?,
+            Operator::I32RemU => push_binop(&mut frames, BinOp::RemU, IntWidth::I32)?,
             Operator::I32And => push_binop(&mut frames, BinOp::And, IntWidth::I32)?,
             Operator::I32Or => push_binop(&mut frames, BinOp::Or, IntWidth::I32)?,
             Operator::I32Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I32)?,
+            Operator::I32Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I32)?,
+            Operator::I32ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I32)?,
+            Operator::I32ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I32)?,
             Operator::I32Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I32)?,
             Operator::I32Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I32)?,
             Operator::I32LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I32)?,
             Operator::I32LeS => push_binop(&mut frames, BinOp::LeS, IntWidth::I32)?,
             Operator::I32GtS => push_binop(&mut frames, BinOp::GtS, IntWidth::I32)?,
             Operator::I32GeS => push_binop(&mut frames, BinOp::GeS, IntWidth::I32)?,
+            Operator::I32LtU => push_binop(&mut frames, BinOp::LtU, IntWidth::I32)?,
+            Operator::I32LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I32)?,
+            Operator::I32GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I32)?,
+            Operator::I32GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I32)?,
             Operator::I32Eqz => push_eqz(&mut frames, IntWidth::I32)?,
 
             Operator::I64Add => push_binop(&mut frames, BinOp::Add, IntWidth::I64)?,
             Operator::I64Sub => push_binop(&mut frames, BinOp::Sub, IntWidth::I64)?,
             Operator::I64Mul => push_binop(&mut frames, BinOp::Mul, IntWidth::I64)?,
             Operator::I64DivS => push_binop(&mut frames, BinOp::DivS, IntWidth::I64)?,
+            Operator::I64DivU => push_binop(&mut frames, BinOp::DivU, IntWidth::I64)?,
             Operator::I64RemS => push_binop(&mut frames, BinOp::RemS, IntWidth::I64)?,
+            Operator::I64RemU => push_binop(&mut frames, BinOp::RemU, IntWidth::I64)?,
             Operator::I64And => push_binop(&mut frames, BinOp::And, IntWidth::I64)?,
             Operator::I64Or => push_binop(&mut frames, BinOp::Or, IntWidth::I64)?,
             Operator::I64Xor => push_binop(&mut frames, BinOp::Xor, IntWidth::I64)?,
+            Operator::I64Shl => push_binop(&mut frames, BinOp::Shl, IntWidth::I64)?,
+            Operator::I64ShrS => push_binop(&mut frames, BinOp::ShrS, IntWidth::I64)?,
+            Operator::I64ShrU => push_binop(&mut frames, BinOp::ShrU, IntWidth::I64)?,
             Operator::I64Eq => push_binop(&mut frames, BinOp::Eq, IntWidth::I64)?,
             Operator::I64Ne => push_binop(&mut frames, BinOp::Ne, IntWidth::I64)?,
             Operator::I64LtS => push_binop(&mut frames, BinOp::LtS, IntWidth::I64)?,
             Operator::I64LeS => push_binop(&mut frames, BinOp::LeS, IntWidth::I64)?,
             Operator::I64GtS => push_binop(&mut frames, BinOp::GtS, IntWidth::I64)?,
             Operator::I64GeS => push_binop(&mut frames, BinOp::GeS, IntWidth::I64)?,
+            Operator::I64LtU => push_binop(&mut frames, BinOp::LtU, IntWidth::I64)?,
+            Operator::I64LeU => push_binop(&mut frames, BinOp::LeU, IntWidth::I64)?,
+            Operator::I64GtU => push_binop(&mut frames, BinOp::GtU, IntWidth::I64)?,
+            Operator::I64GeU => push_binop(&mut frames, BinOp::GeU, IntWidth::I64)?,
             Operator::I64Eqz => push_eqz(&mut frames, IntWidth::I64)?,
 
             Operator::Select | Operator::TypedSelect { .. } => {

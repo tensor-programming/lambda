@@ -13,8 +13,8 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 
 | IR Syntax | Rust Variant | Description |
 | --- | --- | --- |
-| `i32` | `Ty::I32` | 32-bit integer scalar (currently lowered to `WasmI32` = `Int`/`Z`) |
-| `i64` | `Ty::I64` | 64-bit integer scalar (currently lowered to `WasmI64` = `Int`/`Z`) |
+| `i32` | `Ty::I32` | 32-bit integer scalar (`WasmI32 := bv 32` in Rocq/Coq; `Int` in Lean 4 prototype) |
+| `i64` | `Ty::I64` | 64-bit integer scalar (`WasmI64 := bv 64` in Rocq/Coq; `Int` in Lean 4 prototype) |
 | `bool` | `Ty::Bool` | Boolean type (reserved for future typed boolean operations / WIT) |
 | `unit` | `Ty::Unit` | Unit type for void-returning functions |
 | `(ref Name)` | `Ty::Struct(Name)` | Immutable WasmGC struct reference |
@@ -48,7 +48,7 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Integer literal | `(i32.const n)` / `(i64.const n)` | Stores source width (`IntWidth`) and signed `i64` value |
 | Variable | `name` | Parameter or `let`-bound local |
 | Let binding | `(let (name ty) value body)` | Immutable ANF binding preserving evaluation order |
-| Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, rem_s, and, or, xor, eq, ne, lt_s, le_s, gt_s, ge_s}` |
+| Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, eq, ne, lt_s, le_s, gt_s, ge_s, lt_u, le_u, gt_u, ge_u}` |
 | Unary op | `(<w>.eqz operand)` | Produces `i32` (`1` if `operand == 0`, else `0`) |
 | Conditional | `(if (result ty) cond then else)` | Branch taken when `cond != 0`; also used to lift `select` |
 | Struct construct | `(struct.new Name f0 f1 ...)` | Fields in declaration order |
@@ -72,17 +72,20 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 
 | IR Construct | Lean 4 (`src/emit/lean.rs`) | Rocq / Coq (`src/emit/rocq.rs`) |
 | --- | --- | --- |
-| `i32` / `i64` | `WasmI32` / `WasmI64` (`abbrev := Int`) | `WasmI32` / `WasmI64` (`Definition := Z`) |
+| `i32` / `i64` | `WasmI32` / `WasmI64` (`abbrev := Int`) | `WasmI32` / `WasmI64` (`bv 32` / `bv 64` from `WasmBV.v`) |
+| integer literal | `n` / `(-n)` | `(i32_of_Z n)` / `(i64_of_Z n)` |
 | `bool` | `Bool` | `bool` |
 | `unit` / `()` | `Unit` / `()` | `unit` / `tt` |
 | `(struct S (f ty) ...)` | `structure S where f : ty` | `Record S := mk_S { f : ty; }.` |
 | `(effect m/e (p...) ret)` | field `e : p -> ... -> ret` on `structure Effects` | field `e : p -> ... -> ret;` on `Record Effects` |
-| `add` / `sub` / `mul` | `+` / `-` / `*` | `+` / `-` / `*` |
-| `div_s` / `rem_s` | `Int.tdiv` / `Int.tmod` | `Z.quot` / `Z.rem` |
-| `and` / `or` / `xor` | `wasmAnd` / `wasmOr` / `wasmXor` | `Z.land` / `Z.lor` / `Z.lxor` |
-| `eq` / `ne` | `wasmBool (a == b)` / `wasmBool (a != b)` | `wasm_bool (Z.eqb a b)` / `wasm_bool (negb (Z.eqb a b))` |
-| `lt_s` / `le_s` / `gt_s` / `ge_s` | `wasmBool (a < b)` etc. | `wasm_bool (Z.ltb a b)` / `Z.leb` / `Z.gtb` / `Z.geb` |
-| `eqz` | `wasmBool (a == 0)` | `wasm_bool (Z.eqb a 0)` |
+| `add` / `sub` / `mul` | `+` / `-` / `*` | `bv_add` / `bv_sub` / `bv_mul` |
+| `div_s` / `div_u` / `rem_s` / `rem_u` | `Int.tdiv` / `Int.ediv` / `Int.tmod` / `Int.emod` | `bv_div_s` / `bv_div_u` / `bv_rem_s` / `bv_rem_u` |
+| `and` / `or` / `xor` | `wasmAnd` / `wasmOr` / `wasmXor` | `bv_and` / `bv_or` / `bv_xor` |
+| `shl` / `shr_s` / `shr_u` | `wasmShl` / `wasmShrS` / `wasmShrU` | `bv_shl` / `bv_shr_s` / `bv_shr_u` |
+| `eq` / `ne` | `wasmBool (a == b)` / `wasmBool (a != b)` | `bv_eq` / `bv_ne` |
+| `lt_s` / `le_s` / `gt_s` / `ge_s` | `wasmBool (a < b)` etc. | `bv_lt_s` / `bv_le_s` / `bv_gt_s` / `bv_ge_s` |
+| `lt_u` / `le_u` / `gt_u` / `ge_u` | `wasmBool (a < b)` etc. (placeholder) | `bv_lt_u` / `bv_le_u` / `bv_gt_u` / `bv_ge_u` |
+| `eqz` | `wasmBool (a == 0)` | `bv_eqz` |
 | `(if ... c t e)` | `if wasmTruth c then t else e` | `(if wasm_truth c then t else e)` |
 | `(let (x ty) v b)` | `let x : ty := v` (newline) `b` | `let x : ty := v in b` |
 | `(struct.new S ...)` | `(S.mk ...)` | `(mk_S ...)` |

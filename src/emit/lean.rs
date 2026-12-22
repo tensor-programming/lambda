@@ -231,13 +231,22 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
         BinOp::Add => Some("+"),
         BinOp::Sub => Some("-"),
         BinOp::Mul => Some("*"),
-        BinOp::DivS | BinOp::RemS | BinOp::And | BinOp::Or | BinOp::Xor => None,
+        BinOp::DivS
+        | BinOp::DivU
+        | BinOp::RemS
+        | BinOp::RemU
+        | BinOp::And
+        | BinOp::Or
+        | BinOp::Xor
+        | BinOp::Shl
+        | BinOp::ShrS
+        | BinOp::ShrU => None,
         BinOp::Eq => Some("=="),
         BinOp::Ne => Some("!="),
-        BinOp::LtS => Some("<"),
-        BinOp::LeS => Some("<="),
-        BinOp::GtS => Some(">"),
-        BinOp::GeS => Some(">="),
+        BinOp::LtS | BinOp::LtU => Some("<"),
+        BinOp::LeS | BinOp::LeU => Some("<="),
+        BinOp::GtS | BinOp::GtU => Some(">"),
+        BinOp::GeS | BinOp::GeU => Some(">="),
     };
 
     if let Some(sym) = infix {
@@ -257,10 +266,15 @@ fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &
     } else {
         let helper = match op {
             BinOp::DivS => "Int.tdiv",
+            BinOp::DivU => "Int.ediv",
             BinOp::RemS => "Int.tmod",
+            BinOp::RemU => "Int.emod",
             BinOp::And => "wasmAnd",
             BinOp::Or => "wasmOr",
             BinOp::Xor => "wasmXor",
+            BinOp::Shl => "wasmShl",
+            BinOp::ShrS => "wasmShrS",
+            BinOp::ShrU => "wasmShrU",
             _ => unreachable!(),
         };
         let _ = write!(out, "({helper} ");
