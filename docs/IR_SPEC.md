@@ -52,11 +52,13 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | Let binding | `(let (name ty) value body)` | Immutable ANF binding preserving evaluation order |
 | Binary op | `(<w>.<op> lhs rhs)` | `<w>` ∈ `{i32, i64}`; `<op>` ∈ `{add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr, eq, ne, lt_s, le_s, gt_s, ge_s, lt_u, le_u, gt_u, ge_u}` |
 | Unary op | `(<op> operand)` | `eqz`, `clz`, `ctz`, `popcnt`, `i32.wrap_i64`, `i64.extend_i32_s`, `i64.extend_i32_u`, `extend8_s`, `extend16_s`, `i64.extend32_s` |
-| Trap | `(trap unreachable)` | Explicit runtime trap inside `WasmRes` |
+| Trap | `(trap unreachable)` / `(trap out_of_fuel)` | Explicit runtime trap inside `WasmRes` |
 | Ok | `(ok expr)` | Pure value lifted into `WasmRes` |
 | Try-let | `(try-let (name ty) value body)` | Monadic bind (`wasm_bind value (fun name : ty => body)`) |
 | Join-point continuation | `(let-cont (name ((p ty) ...) ret) fun_body body)` | Local continuation for structured `block`/`br`/`br_if`/`br_table` and live-out local mutations |
 | Continuation jump | `(jump cont arg0 ...)` | Tail jump to a local continuation (distinct from `call` so `eff` is never threaded) |
+| Fuel-bounded loop | `(let-fix (name fuel ((p ty) ...) (res ret)) loop_body body)` | Local `fix` loop returning `WasmRes` with `TrapOutOfFuel` on `fuel = O` |
+| Loop jump | `(jump-loop name arg0 ...)` | Entry or back-edge into a local `let-fix` loop |
 | Switch | `(switch (result ty) scrutinee (0 case0) ... (default def))` | Multi-way dispatch lowered from `br_table` |
 | Conditional | `(if (result ty) cond then else)` | Branch taken when `cond != 0`; also used to lift `select` |
 | Struct construct | `(struct.new Name f0 f1 ...)` | Fields in declaration order |
@@ -95,6 +97,7 @@ This document specifies the intermediate representation defined in [src/ir.rs](.
 | `extend8_s` / `extend16_s` / `extend32_s` | `wasmExtend8S` / `wasmExtend16S` / `wasmExtend32S` | `i32_extend8_s` / `i32_extend16_s` / `i64_extend8_s` / `i64_extend16_s` / `i64_extend32_s` |
 | `(trap unreachable)` / `(ok e)` / `(try-let ...)` | `Except.error Trap.unreachable` / `Except.ok e` / `let x <- v` | `(Err TrapUnreachable)` / `(Ok e)` / `(wasm_bind v (fun x : ty => b))` |
 | `(let-cont (k ...) fb b)` / `(jump k ...)` | `let k ... := fb` (newline) `b` / `(k ...)` | `let k ... : Ret := fb in b` / `(k ...)` |
+| `(let-fix (l f ...) lb b)` / `(jump-loop l ...)` | `let rec l (f : Nat) ... := lb` (newline) `b` / `(l ...)` | `let fix l (f_in : nat) ... {struct f_in} : WasmRes Ret := match f_in with \| O => (Err TrapOutOfFuel) \| S f => lb end in b` / `(l fuel ...)` |
 | `(switch ... s (0 c0) ... (default d))` | `match s with \| 0 => c0 ...` | `(match bv_unsigned s with \| 0 => c0 ... \| _ => d end)` |
 | `eq` / `ne` | `wasmBool (a == b)` / `wasmBool (a != b)` | `bv_eq` / `bv_ne` |
 | `lt_s` / `le_s` / `gt_s` / `ge_s` | `wasmBool (a < b)` etc. | `bv_lt_s` / `bv_le_s` / `bv_gt_s` / `bv_ge_s` |

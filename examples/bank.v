@@ -26,3 +26,4 @@ Definition withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI6
     new_bal_1
   else
     (i64_of_Z (-1))).
+

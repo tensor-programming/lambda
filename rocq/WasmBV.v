@@ -178,7 +178,8 @@ Definition wasm_truth (v : WasmI32) : bool := negb (Z.eqb (bv_unsigned v) 0).
 Inductive Trap : Type :=
   | TrapDivByZero
   | TrapIntOverflow
-  | TrapUnreachable.
+  | TrapUnreachable
+  | TrapOutOfFuel.
 
 Inductive WasmRes (A : Type) : Type :=
   | Ok (v : A)

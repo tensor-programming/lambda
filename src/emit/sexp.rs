@@ -214,6 +214,7 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
         }
         Expr::Trap { kind, .. } => match kind {
             TrapKind::Unreachable => out.push_str("(trap unreachable)"),
+            TrapKind::OutOfFuel => out.push_str("(trap out_of_fuel)"),
         },
         Expr::Ok(inner) => {
             out.push_str("(ok ");
@@ -260,6 +261,35 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
             }
             out.push(')');
         }
+        Expr::LetFix {
+            name,
+            fuel_param,
+            params,
+            ret_ty,
+            loop_body,
+            body,
+        } => {
+            let _ = write!(out, "(let-fix ({name} {fuel_param} (");
+            for (i, (pname, pty)) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "({pname} {})", ty_sexp(pty));
+            }
+            let _ = writeln!(out, ") (res {}))", ty_sexp(ret_ty));
+            write_expr(out, loop_body, spaces + 2);
+            out.push('\n');
+            write_expr(out, body, spaces + 2);
+            out.push(')');
+        }
+        Expr::CallLoop { loop_name, args } => {
+            let _ = write!(out, "(jump-loop {loop_name}");
+            for arg in args {
+                out.push(' ');
+                write_expr(out, arg, 0);
+            }
+            out.push(')');
+        }
         Expr::Switch {
             scrutinee,
             cases,
@@ -282,5 +312,44 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
             out.push_str("))");
         }
         Expr::Unit => out.push_str("()"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::FuncDef;
+
+    #[test]
+    fn emits_all_four_func_tags() {
+        let mk = |name: &str, eff: bool, trap: bool| FuncDef {
+            name: name.to_string(),
+            params: vec![],
+            result: Ty::I32,
+            uses_effects: eff,
+            can_trap: trap,
+            uses_fuel: false,
+            is_recursive: false,
+            body: Expr::IntLit {
+                width: IntWidth::I32,
+                value: 0,
+            },
+        };
+        let m = Module {
+            structs: vec![],
+            effects: vec![],
+            functions: vec![
+                mk("f_pure", false, false),
+                mk("f_eff", true, false),
+                mk("f_trap", false, true),
+                mk("f_eff_trap", true, true),
+            ],
+            exports: vec![],
+        };
+        let sexp = emit_sexp(&m);
+        assert!(sexp.contains("(def f_pure () i32"));
+        assert!(sexp.contains("(def-eff f_eff () i32"));
+        assert!(sexp.contains("(def-trap f_trap () (res i32)"));
+        assert!(sexp.contains("(def-eff-trap f_eff_trap () (res i32)"));
     }
 }

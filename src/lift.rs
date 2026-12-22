@@ -1,13 +1,15 @@
 //! WebAssembly (Core + WasmGC) to strongly-typed functional IR lifter.
 //!
 //! Strictly fail-closed: unsupported instructions (such as linear memory ops,
-//! mutable globals, loops, or indirect calls) return [`TranspileError::Unsupported`]
+//! mutable globals, or indirect calls) return [`TranspileError::Unsupported`]
 //! rather than approximating semantics.
 //!
-//! Structured control flow (`block`, `if`/`else`, `br`, `br_if`, `br_table`, `return`)
-//! and live-out local mutations across branches are lowered via join-point
-//! continuation-passing style (`LetFun` / `CallCont`). Straight-line `if`/`else`
-//! blocks with no branches and no live-out local mutations stay in direct style.
+//! Structured control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`,
+//! `return`), live-out local mutations across branches, and direct/mutual recursion
+//! are lowered via join-point continuation-passing style (`LetFun` / `CallCont`)
+//! and fuel-bounded fixed points (`LetFix` / `CallLoop` / `Fixpoint`).
+//! Straight-line `if`/`else` blocks with no branches and no live-out local mutations
+//! stay in direct style.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -217,15 +219,19 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
     }
 
     propagate_effects(&mut functions);
+    detect_recursion(&mut functions);
+    propagate_fuel(&mut functions);
     propagate_traps(&mut functions);
     lower_traps(&mut functions);
 
-    Ok(Module {
+    let module = Module {
         structs: ctx.structs,
         effects: ctx.effects,
         functions,
         exports: ctx.exports,
-    })
+    };
+    crate::check::validate_module(&module)?;
+    Ok(module)
 }
 
 #[derive(Default)]
@@ -439,6 +445,10 @@ enum Stmt<'a> {
         result_ty: Ty,
         body: Vec<Stmt<'a>>,
     },
+    Loop {
+        result_ty: Ty,
+        body: Vec<Stmt<'a>>,
+    },
     If {
         result_ty: Ty,
         then_body: Vec<Stmt<'a>>,
@@ -454,6 +464,10 @@ enum OpenBlock<'a> {
         result_ty: Ty,
         stmts: Vec<Stmt<'a>>,
     },
+    Loop {
+        result_ty: Ty,
+        stmts: Vec<Stmt<'a>>,
+    },
     If {
         result_ty: Ty,
         then_stmts: Vec<Stmt<'a>>,
@@ -464,7 +478,7 @@ enum OpenBlock<'a> {
 impl<'a> OpenBlock<'a> {
     fn current_stmts_mut(&mut self) -> &mut Vec<Stmt<'a>> {
         match self {
-            Self::Func { stmts } | Self::Block { stmts, .. } => stmts,
+            Self::Func { stmts } | Self::Block { stmts, .. } | Self::Loop { stmts, .. } => stmts,
             Self::If {
                 then_stmts,
                 else_stmts: None,
@@ -503,10 +517,11 @@ fn parse_stmts<'a>(
                     else_stmts: None,
                 });
             }
-            Operator::Loop { .. } => {
-                return Err(TranspileError::Unsupported {
-                    feature: "loop",
-                    detail: "loop instruction is not yet supported".to_string(),
+            Operator::Loop { blockty } => {
+                let result_ty = lift_block_type(blockty, ctx)?;
+                stack.push(OpenBlock::Loop {
+                    result_ty,
+                    stmts: Vec::new(),
                 });
             }
             Operator::Else => match stack.last_mut() {
@@ -530,6 +545,15 @@ fn parse_stmts<'a>(
                             TranspileError::InvalidIr("empty block stack".to_string())
                         })?;
                         parent.current_stmts_mut().push(Stmt::Block {
+                            result_ty,
+                            body: stmts,
+                        });
+                    }
+                    OpenBlock::Loop { result_ty, stmts } => {
+                        let parent = stack.last_mut().ok_or_else(|| {
+                            TranspileError::InvalidIr("empty block stack".to_string())
+                        })?;
+                        parent.current_stmts_mut().push(Stmt::Loop {
                             result_ty,
                             body: stmts,
                         });
@@ -586,7 +610,7 @@ fn stmts_have_branch(stmts: &[Stmt<'_>]) -> bool {
                 return true;
             }
             Stmt::Op(_) => {}
-            Stmt::Block { body, .. } => {
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => {
                 if stmts_have_branch(body) {
                     return true;
                 }
@@ -605,6 +629,30 @@ fn stmts_have_branch(stmts: &[Stmt<'_>]) -> bool {
     false
 }
 
+fn stmts_have_loop(stmts: &[Stmt<'_>]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Loop { .. } => return true,
+            Stmt::Block { body, .. } => {
+                if stmts_have_loop(body) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_loop(then_body) || stmts_have_loop(else_body) {
+                    return true;
+                }
+            }
+            Stmt::Op(_) | Stmt::BrTable { .. } => {}
+        }
+    }
+    false
+}
+
 fn collect_local_writes(stmts: &[Stmt<'_>], out: &mut BTreeSet<u32>) {
     for stmt in stmts {
         match stmt {
@@ -614,7 +662,7 @@ fn collect_local_writes(stmts: &[Stmt<'_>], out: &mut BTreeSet<u32>) {
                 out.insert(*local_index);
             }
             Stmt::Op(_) | Stmt::BrTable { .. } => {}
-            Stmt::Block { body, .. } => collect_local_writes(body, out),
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => collect_local_writes(body, out),
             Stmt::If {
                 then_body,
                 else_body,
@@ -634,7 +682,7 @@ fn collect_local_reads(stmts: &[Stmt<'_>], out: &mut HashSet<u32>) {
                 out.insert(*local_index);
             }
             Stmt::Op(_) | Stmt::BrTable { .. } => {}
-            Stmt::Block { body, .. } => collect_local_reads(body, out),
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => collect_local_reads(body, out),
             Stmt::If {
                 then_body,
                 else_body,
@@ -673,12 +721,17 @@ enum BranchTarget {
         result_ty: Ty,
         mutated_locals: Vec<u32>,
     },
+    Loop {
+        name: String,
+        carried_locals: Vec<u32>,
+    },
 }
 
 impl BranchTarget {
-    fn result_ty(&self) -> &Ty {
+    fn branch_result_ty(&self) -> &Ty {
         match self {
             Self::Return { result_ty } | Self::Cont { result_ty, .. } => result_ty,
+            Self::Loop { .. } => &Ty::Unit,
         }
     }
 }
@@ -749,17 +802,19 @@ fn lift_function(
         fresh_counter: 0,
         uses_effects: false,
         can_trap: false,
+        uses_fuel: false,
     };
 
     let init_state = LiftState {
         stack: Vec::new(),
         locals,
     };
-    let targets = vec![BranchTarget::Return {
+    let ret_target = BranchTarget::Return {
         result_ty: entry.sig.result.clone(),
-    }];
+    };
+    let targets = vec![ret_target.clone()];
     let outer_reads = HashSet::new();
-    let body_expr = lifter.lift_stmts(&stmts, init_state, &targets, &outer_reads)?;
+    let body_expr = lifter.lift_stmts(&stmts, init_state, &targets, &ret_target, &outer_reads)?;
 
     Ok(FuncDef {
         name: entry.name.clone(),
@@ -767,6 +822,8 @@ fn lift_function(
         result: entry.sig.result.clone(),
         uses_effects: lifter.uses_effects,
         can_trap: lifter.can_trap,
+        uses_fuel: lifter.uses_fuel,
+        is_recursive: false,
         body: body_expr,
     })
 }
@@ -778,6 +835,7 @@ struct FuncLifter<'a> {
     fresh_counter: usize,
     uses_effects: bool,
     can_trap: bool,
+    uses_fuel: bool,
 }
 
 impl FuncLifter<'_> {
@@ -876,6 +934,24 @@ impl FuncLifter<'_> {
                     args,
                 }
             }
+            BranchTarget::Loop {
+                name,
+                carried_locals,
+            } => {
+                let mut args = Vec::new();
+                for &l_idx in carried_locals {
+                    if let Some((expr, _)) = locals.get(l_idx as usize) {
+                        args.push(expr.clone());
+                    }
+                }
+                if args.is_empty() {
+                    args.push(Expr::Unit);
+                }
+                Expr::CallLoop {
+                    loop_name: name.clone(),
+                    args,
+                }
+            }
         }
     }
 
@@ -884,6 +960,7 @@ impl FuncLifter<'_> {
         stmts: &[Stmt<'_>],
         mut state: LiftState,
         targets: &[BranchTarget],
+        fallthrough: &BranchTarget,
         outer_reads: &HashSet<u32>,
     ) -> Result<Expr, TranspileError> {
         let mut binds: Vec<(String, Ty, Expr)> = Vec::new();
@@ -895,7 +972,27 @@ impl FuncLifter<'_> {
 
             match stmt {
                 Stmt::Block { result_ty, body } => {
-                    let expr = self.lift_block(result_ty, body, rest, state, targets, outer_reads)?;
+                    let expr = self.lift_block(
+                        result_ty,
+                        body,
+                        rest,
+                        state,
+                        targets,
+                        fallthrough,
+                        outer_reads,
+                    )?;
+                    return Ok(fold_bindings(binds, expr));
+                }
+                Stmt::Loop { result_ty, body } => {
+                    let expr = self.lift_loop(
+                        result_ty,
+                        body,
+                        rest,
+                        state,
+                        targets,
+                        fallthrough,
+                        outer_reads,
+                    )?;
                     return Ok(fold_bindings(binds, expr));
                 }
                 Stmt::If {
@@ -905,7 +1002,7 @@ impl FuncLifter<'_> {
                 } => {
                     let (cond, _) = pop_val(&mut state.stack)?;
 
-                    // Check whether we can stay in clean direct style (no branches, no live-out mutations).
+                    // Check whether we can stay in clean direct style (no branches, no loops, no live-out mutations).
                     let mut live_reads = outer_reads.clone();
                     collect_local_reads(rest, &mut live_reads);
                     let mut writes = BTreeSet::new();
@@ -915,6 +1012,8 @@ impl FuncLifter<'_> {
 
                     if !stmts_have_branch(then_body)
                         && !stmts_have_branch(else_body)
+                        && !stmts_have_loop(then_body)
+                        && !stmts_have_loop(else_body)
                         && !mutates_live
                     {
                         let then_expr = self.lift_direct_branch(then_body, result_ty, &state.locals)?;
@@ -932,7 +1031,7 @@ impl FuncLifter<'_> {
                         continue;
                     }
 
-                    // CPS join-point path for branching or live-out local-mutating `if`.
+                    // CPS join-point path for branching, looping, or live-out local-mutating `if`.
                     let expr = self.lift_if_cps(
                         cond,
                         result_ty,
@@ -941,6 +1040,7 @@ impl FuncLifter<'_> {
                         rest,
                         state,
                         targets,
+                        fallthrough,
                         outer_reads,
                         writes,
                         &live_reads,
@@ -954,7 +1054,7 @@ impl FuncLifter<'_> {
                 } => {
                     let (scrutinee, scrutinee_ty) = pop_val(&mut state.stack)?;
                     let default_target = Self::resolve_target(targets, *default)?;
-                    let branch_val = if matches!(default_target.result_ty(), Ty::Unit) {
+                    let branch_val = if matches!(default_target.branch_result_ty(), Ty::Unit) {
                         None
                     } else {
                         let (v, vty) = pop_val(&mut state.stack)?;
@@ -997,7 +1097,7 @@ impl FuncLifter<'_> {
                     }
                     Operator::Return => {
                         let ret_target = &targets[0];
-                        let val = if matches!(ret_target.result_ty(), Ty::Unit) {
+                        let val = if matches!(ret_target.branch_result_ty(), Ty::Unit) {
                             None
                         } else {
                             Some(pop_val(&mut state.stack)?.0)
@@ -1009,7 +1109,7 @@ impl FuncLifter<'_> {
                     }
                     Operator::Br { relative_depth } => {
                         let target = Self::resolve_target(targets, *relative_depth)?;
-                        let val = if matches!(target.result_ty(), Ty::Unit) {
+                        let val = if matches!(target.branch_result_ty(), Ty::Unit) {
                             None
                         } else {
                             Some(pop_val(&mut state.stack)?.0)
@@ -1022,7 +1122,7 @@ impl FuncLifter<'_> {
                     Operator::BrIf { relative_depth } => {
                         let (cond, _) = pop_val(&mut state.stack)?;
                         let target = Self::resolve_target(targets, *relative_depth)?;
-                        let branch_val = if matches!(target.result_ty(), Ty::Unit) {
+                        let branch_val = if matches!(target.branch_result_ty(), Ty::Unit) {
                             None
                         } else {
                             let (v, vty) = pop_val(&mut state.stack)?;
@@ -1031,7 +1131,8 @@ impl FuncLifter<'_> {
                             Some(v_bound)
                         };
                         let then_expr = Self::emit_jump(target, branch_val, &state.locals);
-                        let else_expr = self.lift_stmts(rest, state, targets, outer_reads)?;
+                        let else_expr =
+                            self.lift_stmts(rest, state, targets, fallthrough, outer_reads)?;
                         let if_expr = Expr::If {
                             cond: Box::new(cond),
                             then_branch: Box::new(then_expr),
@@ -1049,18 +1150,15 @@ impl FuncLifter<'_> {
             idx += 1;
         }
 
-        // Implicit fallthrough at end of slice jumps to the innermost enclosing target.
-        let target = targets
-            .last()
-            .ok_or_else(|| TranspileError::InvalidIr("empty target stack".to_string()))?;
-        let val = if matches!(target.result_ty(), Ty::Unit) {
+        // Implicit fallthrough at end of slice jumps to `fallthrough`.
+        let val = if matches!(fallthrough.branch_result_ty(), Ty::Unit) {
             None
         } else {
             Some(pop_val(&mut state.stack)?.0)
         };
         Ok(fold_bindings(
             binds,
-            Self::emit_jump(target, val, &state.locals),
+            Self::emit_jump(fallthrough, val, &state.locals),
         ))
     }
 
@@ -1074,16 +1172,18 @@ impl FuncLifter<'_> {
             stack: Vec::new(),
             locals: locals.to_vec(),
         };
-        let targets = vec![BranchTarget::Return {
+        let ret_target = BranchTarget::Return {
             result_ty: result_ty.clone(),
-        }];
+        };
+        let targets = vec![ret_target.clone()];
         let saved_ret_ty = std::mem::replace(&mut self.func_ret_ty, result_ty.clone());
         let outer_reads = HashSet::new();
-        let res = self.lift_stmts(stmts, state, &targets, &outer_reads);
+        let res = self.lift_stmts(stmts, state, &targets, &ret_target, &outer_reads);
         self.func_ret_ty = saved_ret_ty;
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lift_block(
         &mut self,
         result_ty: &Ty,
@@ -1091,6 +1191,7 @@ impl FuncLifter<'_> {
         rest: &[Stmt<'_>],
         mut state: LiftState,
         targets: &[BranchTarget],
+        fallthrough: &BranchTarget,
         outer_reads: &HashSet<u32>,
     ) -> Result<Expr, TranspileError> {
         let mut pre_binds = Vec::new();
@@ -1105,37 +1206,40 @@ impl FuncLifter<'_> {
             .filter(|l| live_reads.contains(l))
             .collect();
 
-        // Tail-position optimization: alias parent target directly when nothing follows.
+        // Tail-position optimization: alias fallthrough target directly when nothing follows.
         if rest.is_empty()
             && state.stack.is_empty()
             && live_mutated.is_empty()
-            && targets.last().is_some_and(|t| t.result_ty() == result_ty)
+            && fallthrough.branch_result_ty() == result_ty
         {
             let inner_state = LiftState {
                 stack: Vec::new(),
                 locals: state.locals,
             };
             let mut inner_targets = targets.to_vec();
-            let parent = targets.last().cloned().unwrap();
-            inner_targets.push(parent);
-            let expr = self.lift_stmts(body, inner_state, &inner_targets, &live_reads)?;
+            inner_targets.push(fallthrough.clone());
+            let expr =
+                self.lift_stmts(body, inner_state, &inner_targets, fallthrough, &live_reads)?;
             return Ok(fold_bindings(pre_binds, expr));
         }
 
         let cont = self.make_continuation(result_ty, &live_mutated, &state)?;
-        let cont_body = self.lift_stmts(rest, cont.rest_state, targets, outer_reads)?;
+        let cont_body =
+            self.lift_stmts(rest, cont.rest_state, targets, fallthrough, outer_reads)?;
 
-        let mut inner_targets = targets.to_vec();
-        inner_targets.push(BranchTarget::Cont {
+        let cont_target = BranchTarget::Cont {
             name: cont.name.clone(),
             result_ty: result_ty.clone(),
             mutated_locals: live_mutated,
-        });
+        };
+        let mut inner_targets = targets.to_vec();
+        inner_targets.push(cont_target.clone());
         let inner_state = LiftState {
             stack: Vec::new(),
             locals: state.locals,
         };
-        let lifted_body = self.lift_stmts(body, inner_state, &inner_targets, &live_reads)?;
+        let lifted_body =
+            self.lift_stmts(body, inner_state, &inner_targets, &cont_target, &live_reads)?;
 
         let expr = finalize_cont(
             cont.name,
@@ -1144,6 +1248,119 @@ impl FuncLifter<'_> {
             cont_body,
             lifted_body,
         );
+        Ok(fold_bindings(pre_binds, expr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lift_loop(
+        &mut self,
+        result_ty: &Ty,
+        body: &[Stmt<'_>],
+        rest: &[Stmt<'_>],
+        mut state: LiftState,
+        targets: &[BranchTarget],
+        fallthrough: &BranchTarget,
+        outer_reads: &HashSet<u32>,
+    ) -> Result<Expr, TranspileError> {
+        self.uses_fuel = true;
+        self.can_trap = true;
+
+        let mut pre_binds = Vec::new();
+        self.bind_stack_nontrivial(&mut state.stack, &mut pre_binds);
+
+        let mut live_reads = outer_reads.clone();
+        collect_local_reads(rest, &mut live_reads);
+        let mut body_reads = HashSet::new();
+        collect_local_reads(body, &mut body_reads);
+        let mut writes = BTreeSet::new();
+        collect_local_writes(body, &mut writes);
+
+        let live_mutated: Vec<u32> = writes
+            .iter()
+            .copied()
+            .filter(|l| live_reads.contains(l))
+            .collect();
+        let carried_locals: Vec<u32> = writes
+            .into_iter()
+            .filter(|l| body_reads.contains(l) || live_reads.contains(l))
+            .collect();
+
+        // Build post-loop continuation (or alias `fallthrough` directly in tail position).
+        let (exit_cont, exit_target) = if rest.is_empty()
+            && state.stack.is_empty()
+            && live_mutated.is_empty()
+            && fallthrough.branch_result_ty() == result_ty
+        {
+            (None, fallthrough.clone())
+        } else {
+            let cont = self.make_continuation(result_ty, &live_mutated, &state)?;
+            let cont_body =
+                self.lift_stmts(rest, cont.rest_state, targets, fallthrough, outer_reads)?;
+            let target = BranchTarget::Cont {
+                name: cont.name.clone(),
+                result_ty: result_ty.clone(),
+                mutated_locals: live_mutated,
+            };
+            (Some((cont.name, cont.params, cont_body)), target)
+        };
+
+        let loop_name = self.fresh("loop");
+        let fuel_param = self.fresh("fuel");
+
+        let mut loop_params = Vec::with_capacity(carried_locals.len().max(1));
+        let mut init_args = Vec::with_capacity(carried_locals.len().max(1));
+        let mut loop_locals = state.locals.clone();
+
+        for &l_idx in &carried_locals {
+            let (init_expr, lty) = state
+                .locals
+                .get(l_idx as usize)
+                .cloned()
+                .ok_or_else(|| TranspileError::InvalidIr(format!("unknown local {l_idx}")))?;
+            let base = self.local_base_name(l_idx);
+            let p_name = self.fresh(&base);
+            loop_params.push((p_name.clone(), lty.clone()));
+            init_args.push(init_expr);
+            loop_locals[l_idx as usize] = (Expr::Var(p_name), lty);
+        }
+        if loop_params.is_empty() {
+            loop_params.push(("_u".to_string(), Ty::Unit));
+            init_args.push(Expr::Unit);
+        }
+
+        let loop_target = BranchTarget::Loop {
+            name: loop_name.clone(),
+            carried_locals,
+        };
+        let mut inner_targets = targets.to_vec();
+        inner_targets.push(loop_target);
+        let loop_state = LiftState {
+            stack: Vec::new(),
+            locals: loop_locals,
+        };
+        let mut inner_reads = live_reads;
+        inner_reads.extend(body_reads);
+        let loop_body =
+            self.lift_stmts(body, loop_state, &inner_targets, &exit_target, &inner_reads)?;
+
+        let let_fix = Expr::LetFix {
+            name: loop_name.clone(),
+            fuel_param,
+            params: loop_params,
+            ret_ty: self.func_ret_ty.clone(),
+            loop_body: Box::new(loop_body),
+            body: Box::new(Expr::CallLoop {
+                loop_name,
+                args: init_args,
+            }),
+        };
+
+        let expr = match exit_cont {
+            None => let_fix,
+            Some((k_name, k_params, k_body)) => {
+                finalize_cont(k_name, k_params, self.func_ret_ty.clone(), k_body, let_fix)
+            }
+        };
         Ok(fold_bindings(pre_binds, expr))
     }
 
@@ -1157,6 +1374,7 @@ impl FuncLifter<'_> {
         rest: &[Stmt<'_>],
         mut state: LiftState,
         targets: &[BranchTarget],
+        fallthrough: &BranchTarget,
         outer_reads: &HashSet<u32>,
         writes: BTreeSet<u32>,
         live_reads: &HashSet<u32>,
@@ -1170,14 +1388,16 @@ impl FuncLifter<'_> {
             .collect();
 
         let cont = self.make_continuation(result_ty, &live_mutated, &state)?;
-        let cont_body = self.lift_stmts(rest, cont.rest_state, targets, outer_reads)?;
+        let cont_body =
+            self.lift_stmts(rest, cont.rest_state, targets, fallthrough, outer_reads)?;
 
-        let mut inner_targets = targets.to_vec();
-        inner_targets.push(BranchTarget::Cont {
+        let cont_target = BranchTarget::Cont {
             name: cont.name.clone(),
             result_ty: result_ty.clone(),
             mutated_locals: live_mutated,
-        });
+        };
+        let mut inner_targets = targets.to_vec();
+        inner_targets.push(cont_target.clone());
         let then_state = LiftState {
             stack: Vec::new(),
             locals: state.locals.clone(),
@@ -1186,8 +1406,10 @@ impl FuncLifter<'_> {
             stack: Vec::new(),
             locals: state.locals,
         };
-        let then_expr = self.lift_stmts(then_body, then_state, &inner_targets, live_reads)?;
-        let else_expr = self.lift_stmts(else_body, else_state, &inner_targets, live_reads)?;
+        let then_expr =
+            self.lift_stmts(then_body, then_state, &inner_targets, &cont_target, live_reads)?;
+        let else_expr =
+            self.lift_stmts(else_body, else_state, &inner_targets, &cont_target, live_reads)?;
 
         let if_expr = Expr::If {
             cond: Box::new(cond),
@@ -1547,6 +1769,10 @@ fn count_cont_calls(expr: &Expr, target: &str) -> usize {
         Expr::LetFun { fun_body, body, .. } => {
             count_cont_calls(fun_body, target) + count_cont_calls(body, target)
         }
+        Expr::LetFix {
+            loop_body, body, ..
+        } => count_cont_calls(loop_body, target) + count_cont_calls(body, target),
+        Expr::CallLoop { args, .. } => args.iter().map(|a| count_cont_calls(a, target)).sum(),
         Expr::BinOp { lhs, rhs, .. } => {
             count_cont_calls(lhs, target) + count_cont_calls(rhs, target)
         }
@@ -1640,6 +1866,34 @@ fn inline_single_cont(
                     params: fp,
                     ret_ty,
                     fun_body,
+                    body: Box::new(inline_single_cont(*body, target, params, cont_body)),
+                }
+            }
+        }
+        Expr::LetFix {
+            name,
+            fuel_param,
+            params: lp,
+            ret_ty,
+            loop_body,
+            body,
+        } => {
+            if count_cont_calls(&loop_body, target) == 1 {
+                Expr::LetFix {
+                    name,
+                    fuel_param,
+                    params: lp,
+                    ret_ty,
+                    loop_body: Box::new(inline_single_cont(*loop_body, target, params, cont_body)),
+                    body,
+                }
+            } else {
+                Expr::LetFix {
+                    name,
+                    fuel_param,
+                    params: lp,
+                    ret_ty,
+                    loop_body,
                     body: Box::new(inline_single_cont(*body, target, params, cont_body)),
                 }
             }
@@ -1810,13 +2064,18 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
         Expr::Call { func, args } => {
             targets.contains(func) || args.iter().any(|a| expr_calls_any(a, targets))
         }
-        Expr::CallCont { args, .. } => args.iter().any(|a| expr_calls_any(a, targets)),
+        Expr::CallCont { args, .. } | Expr::CallLoop { args, .. } => {
+            args.iter().any(|a| expr_calls_any(a, targets))
+        }
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
             expr_calls_any(value, targets) || expr_calls_any(body, targets)
         }
         Expr::LetFun { fun_body, body, .. } => {
             expr_calls_any(fun_body, targets) || expr_calls_any(body, targets)
         }
+        Expr::LetFix {
+            loop_body, body, ..
+        } => expr_calls_any(loop_body, targets) || expr_calls_any(body, targets),
         Expr::BinOp { lhs, rhs, .. } => {
             expr_calls_any(lhs, targets) || expr_calls_any(rhs, targets)
         }
@@ -1843,6 +2102,184 @@ fn expr_calls_any(expr: &Expr, targets: &HashSet<String>) -> bool {
         }
         Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any(f, targets)),
         Expr::StructGet { target, .. } => expr_calls_any(target, targets),
+    }
+}
+
+/// Collects all module-level functions directly called inside `expr`.
+fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => {}
+        Expr::Call { func, args } => {
+            out.insert(func.clone());
+            for a in args {
+                collect_direct_calls(a, out);
+            }
+        }
+        Expr::CallCont { args, .. }
+        | Expr::CallLoop { args, .. }
+        | Expr::EffectCall { args, .. } => {
+            for a in args {
+                collect_direct_calls(a, out);
+            }
+        }
+        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
+            collect_direct_calls(value, out);
+            collect_direct_calls(body, out);
+        }
+        Expr::LetFun { fun_body, body, .. } => {
+            collect_direct_calls(fun_body, out);
+            collect_direct_calls(body, out);
+        }
+        Expr::LetFix {
+            loop_body, body, ..
+        } => {
+            collect_direct_calls(loop_body, out);
+            collect_direct_calls(body, out);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_direct_calls(lhs, out);
+            collect_direct_calls(rhs, out);
+        }
+        Expr::UnOp { operand, .. } | Expr::Ok(operand) => collect_direct_calls(operand, out),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_direct_calls(cond, out);
+            collect_direct_calls(then_branch, out);
+            collect_direct_calls(else_branch, out);
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            collect_direct_calls(scrutinee, out);
+            for c in cases {
+                collect_direct_calls(c, out);
+            }
+            collect_direct_calls(default, out);
+        }
+        Expr::StructNew { fields, .. } => {
+            for f in fields {
+                collect_direct_calls(f, out);
+            }
+        }
+        Expr::StructGet { target, .. } => collect_direct_calls(target, out),
+    }
+}
+
+/// Detects direct and mutual recursion via call-graph reachability.
+/// Marks every function in a cycle with `is_recursive = true`, `uses_fuel = true`, `can_trap = true`.
+fn detect_recursion(functions: &mut [FuncDef]) {
+    let mut call_graph: HashMap<String, HashSet<String>> = HashMap::with_capacity(functions.len());
+    for func in functions.iter() {
+        let mut callees = HashSet::new();
+        collect_direct_calls(&func.body, &mut callees);
+        call_graph.insert(func.name.clone(), callees);
+    }
+
+    for func in functions.iter_mut() {
+        let mut visited = HashSet::new();
+        let mut stack: Vec<String> = call_graph
+            .get(&func.name)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut recursive = false;
+        while let Some(node) = stack.pop() {
+            if node == func.name {
+                recursive = true;
+                break;
+            }
+            if visited.insert(node.clone())
+                && let Some(next) = call_graph.get(&node)
+            {
+                for n in next {
+                    stack.push(n.clone());
+                }
+            }
+        }
+        if recursive {
+            func.is_recursive = true;
+            func.uses_fuel = true;
+            func.can_trap = true;
+        }
+    }
+}
+
+/// Fixed-point propagation of `uses_fuel` (and implied `can_trap`) across internal calls.
+fn propagate_fuel(functions: &mut [FuncDef]) {
+    let mut fueled: HashSet<String> = functions
+        .iter()
+        .filter(|f| f.uses_fuel)
+        .map(|f| f.name.clone())
+        .collect();
+
+    loop {
+        let mut changed = false;
+        for func in functions.iter_mut() {
+            if !func.uses_fuel && expr_calls_any_named(&func.body, &fueled) {
+                func.uses_fuel = true;
+                func.can_trap = true;
+                fueled.insert(func.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn expr_calls_any_named(expr: &Expr, targets: &HashSet<String>) -> bool {
+    match expr {
+        Expr::IntLit { .. } | Expr::Var(_) | Expr::Unit | Expr::Trap { .. } => false,
+        Expr::Call { func, args } => {
+            targets.contains(func) || args.iter().any(|a| expr_calls_any_named(a, targets))
+        }
+        Expr::CallCont { args, .. }
+        | Expr::CallLoop { args, .. }
+        | Expr::EffectCall { args, .. } => args.iter().any(|a| expr_calls_any_named(a, targets)),
+        Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
+            expr_calls_any_named(value, targets) || expr_calls_any_named(body, targets)
+        }
+        Expr::LetFun { fun_body, body, .. } => {
+            expr_calls_any_named(fun_body, targets) || expr_calls_any_named(body, targets)
+        }
+        Expr::LetFix {
+            loop_body, body, ..
+        } => expr_calls_any_named(loop_body, targets) || expr_calls_any_named(body, targets),
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_calls_any_named(lhs, targets) || expr_calls_any_named(rhs, targets)
+        }
+        Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any_named(operand, targets),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_calls_any_named(cond, targets)
+                || expr_calls_any_named(then_branch, targets)
+                || expr_calls_any_named(else_branch, targets)
+        }
+        Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+            ..
+        } => {
+            expr_calls_any_named(scrutinee, targets)
+                || cases.iter().any(|c| expr_calls_any_named(c, targets))
+                || expr_calls_any_named(default, targets)
+        }
+        Expr::StructNew { fields, .. } => fields.iter().any(|f| expr_calls_any_named(f, targets)),
+        Expr::StructGet { target, .. } => expr_calls_any_named(target, targets),
     }
 }
 
@@ -1881,7 +2318,9 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
         Expr::Call { func, args } => {
             trapping.contains(func) || args.iter().any(|a| expr_calls_any_trap(a, trapping))
         }
-        Expr::CallCont { args, .. } | Expr::EffectCall { args, .. } => {
+        Expr::CallCont { args, .. }
+        | Expr::CallLoop { args, .. }
+        | Expr::EffectCall { args, .. } => {
             args.iter().any(|a| expr_calls_any_trap(a, trapping))
         }
         Expr::Let { value, body, .. } | Expr::TryLet { value, body, .. } => {
@@ -1890,6 +2329,9 @@ fn expr_calls_any_trap(expr: &Expr, trapping: &HashSet<String>) -> bool {
         Expr::LetFun { fun_body, body, .. } => {
             expr_calls_any_trap(fun_body, trapping) || expr_calls_any_trap(body, trapping)
         }
+        Expr::LetFix {
+            loop_body, body, ..
+        } => expr_calls_any_trap(loop_body, trapping) || expr_calls_any_trap(body, trapping),
         Expr::UnOp { operand, .. } | Expr::Ok(operand) => expr_calls_any_trap(operand, trapping),
         Expr::If {
             cond,
@@ -1958,7 +2400,11 @@ impl TrapLowerCtx<'_> {
 
     fn is_direct_monadic(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::Trap { .. } | Expr::Ok(_) | Expr::TryLet { .. } | Expr::CallCont { .. } => true,
+            Expr::Trap { .. }
+            | Expr::Ok(_)
+            | Expr::TryLet { .. }
+            | Expr::CallCont { .. }
+            | Expr::CallLoop { .. } => true,
             Expr::BinOp { op, .. } => op.can_trap(),
             Expr::Call { func, .. } => self.trapping_funcs.contains(func),
             _ => false,
@@ -2012,6 +2458,25 @@ impl TrapLowerCtx<'_> {
                     params,
                     ret_ty,
                     fun_body: Box::new(fun_body),
+                    body: Box::new(body),
+                }
+            }
+            Expr::LetFix {
+                name,
+                fuel_param,
+                params,
+                ret_ty,
+                loop_body,
+                body,
+            } => {
+                let loop_body = self.lower_monadic(*loop_body);
+                let body = self.lower_monadic(*body);
+                Expr::LetFix {
+                    name,
+                    fuel_param,
+                    params,
+                    ret_ty,
+                    loop_body: Box::new(loop_body),
                     body: Box::new(body),
                 }
             }
@@ -2100,6 +2565,13 @@ impl TrapLowerCtx<'_> {
                     .collect();
                 Expr::CallCont { cont, args }
             }
+            Expr::CallLoop { loop_name, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::CallLoop { loop_name, args }
+            }
             other => other,
         }
     }
@@ -2160,6 +2632,13 @@ impl TrapLowerCtx<'_> {
                     .map(|a| self.lower_pure(a, binds))
                     .collect();
                 Expr::CallCont { cont, args }
+            }
+            Expr::CallLoop { loop_name, args } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.lower_pure(a, binds))
+                    .collect();
+                Expr::CallLoop { loop_name, args }
             }
             Expr::EffectCall { effect, args } => {
                 let args = args
@@ -2245,7 +2724,10 @@ impl TrapLowerCtx<'_> {
                 Expr::Var(name)
             }
             Expr::Ok(inner) => self.lower_pure(*inner, binds),
-            Expr::TryLet { .. } | Expr::LetFun { .. } | Expr::Switch { .. } => expr,
+            Expr::TryLet { .. }
+            | Expr::LetFun { .. }
+            | Expr::LetFix { .. }
+            | Expr::Switch { .. } => expr,
         }
     }
 }
@@ -2260,4 +2742,93 @@ fn wrap_try_binds(binds: Vec<(String, Ty, Expr)>, tail: Expr) -> Expr {
             value: Box::new(value),
             body: Box::new(body),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsupported_wasm_features_fail_closed() {
+        let global_wat = "(module (global (mut i32) (i32.const 0)))";
+        assert!(matches!(
+            lift_wat(global_wat),
+            Err(TranspileError::Unsupported { feature: "globals", .. })
+        ));
+
+        let mut_struct_wat = "(module (type $S (struct (field (mut i32)))))";
+        assert!(matches!(
+            lift_wat(mut_struct_wat),
+            Err(TranspileError::Unsupported { feature: "mutable-struct-field", .. })
+        ));
+
+        let mem_import_wat = r#"(module (import "env" "mem" (memory 1)))"#;
+        assert!(matches!(
+            lift_wat(mem_import_wat),
+            Err(TranspileError::Unsupported { feature: "non-function-import", .. })
+        ));
+
+        let array_wat = "(module (type $A (array i32)))";
+        assert!(matches!(
+            lift_wat(array_wat),
+            Err(TranspileError::Unsupported { feature: "wasmgc-array", .. })
+        ));
+
+        let multi_val_wat = "(module (func (result i32 i32) (i32.const 1) (i32.const 2)))";
+        assert!(matches!(
+            lift_wat(multi_val_wat),
+            Err(TranspileError::Unsupported { feature: "multi-value", .. })
+        ));
+    }
+
+    #[test]
+    fn finalize_cont_eliminates_dead_and_inlines_single_use() {
+        let dead = finalize_cont(
+            "k_0".to_string(),
+            vec![("x".to_string(), Ty::I32)],
+            Ty::I32,
+            Expr::Var("x".to_string()),
+            Expr::IntLit {
+                width: IntWidth::I32,
+                value: 7,
+            },
+        );
+        assert!(matches!(dead, Expr::IntLit { value: 7, .. }));
+
+        let single = finalize_cont(
+            "k_0".to_string(),
+            vec![("x".to_string(), Ty::I32)],
+            Ty::I32,
+            Expr::BinOp {
+                op: BinOp::Add,
+                width: IntWidth::I32,
+                lhs: Box::new(Expr::Var("x".to_string())),
+                rhs: Box::new(Expr::IntLit {
+                    width: IntWidth::I32,
+                    value: 1,
+                }),
+            },
+            Expr::CallCont {
+                cont: "k_0".to_string(),
+                args: vec![Expr::IntLit {
+                    width: IntWidth::I32,
+                    value: 41,
+                }],
+            },
+        );
+        assert!(matches!(single, Expr::Let { .. }));
+    }
+
+    #[test]
+    fn lifted_examples_pass_self_validation() {
+        for wat in [
+            include_str!("../examples/bank.wat"),
+            include_str!("../examples/bv_ops.wat"),
+            include_str!("../examples/traps_and_conv.wat"),
+            include_str!("../examples/control_flow.wat"),
+        ] {
+            let module = lift_wat(wat).expect("example should lift and self-validate");
+            crate::check::validate_module(&module).expect("re-validation should pass");
+        }
+    }
 }
