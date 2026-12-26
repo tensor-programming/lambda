@@ -53,6 +53,18 @@ pub fn parse_contracts(src: &str) -> Result<Vec<ParsedContract>, TranspileError>
 /// Fails closed if a contract targets an unknown effect, has an ambiguous unqualified name,
 /// duplicates an existing contract, or mismatches the effect's parameter arity.
 ///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), lambda::TranspileError> {
+/// let wat = r#"(module (import "env" "get" (func (param i32) (result i32))))"#;
+/// let mut module = lambda::lift_wat(wat)?;
+/// lambda::apply_contracts(&mut module, "effect env.get(x) { ensures(r): bv_signed r >= 0; }")?;
+/// assert!(module.effects[0].contract.is_some());
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Errors
 /// Returns [`TranspileError::InvalidIr`] if parsing or validation fails.
 pub fn apply_contracts(module: &mut Module, contracts_src: &str) -> Result<(), TranspileError> {
@@ -171,7 +183,7 @@ impl<'a> Parser<'a> {
     }
 
     fn preview(&self) -> &str {
-        let end = self.rest().len().min(32);
+        let end = self.rest().floor_char_boundary(32);
         self.rest()[..end].trim()
     }
 
@@ -361,5 +373,9 @@ mod tests {
 
         let empty_block = "effect db.load_account(id) { }";
         assert!(apply_contracts(&mut module, empty_block).is_err());
+
+        // Multi-byte UTF-8 characters straddling byte 32 must return Err, never panic.
+        let utf8_err = "effect db.load_account(id) { requires: ∀ x, x ≠ 0 ∧ x ≤ 10 → x ≥ 0";
+        assert!(apply_contracts(&mut module, utf8_err).is_err());
     }
 }

@@ -570,7 +570,7 @@ pub struct FuncDef {
 }
 
 /// Complete lifted module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Module {
     /// Lifted WasmGC struct / WIT `record` definitions.
     pub structs: Vec<StructDef>,
@@ -585,24 +585,29 @@ pub struct Module {
 }
 
 /// Reserved Rocq/Coq, Lean 4, and prelude identifiers escaped by [`sanitize_ident`].
+// Sorted alphabetically so `RESERVED_IDENTS.binary_search` runs in O(log n).
 const RESERVED_IDENTS: &[&str] = &[
-    // Rocq / Coq keywords & commands
-    "as", "at", "cofix", "else", "end", "exists", "exists2", "fix", "for", "forall", "fun", "if",
-    "IF", "in", "let", "match", "mod", "Prop", "return", "Set", "then", "Type", "using", "where",
-    "with", "Definition", "Fixpoint", "Inductive", "Record", "Theorem", "Lemma", "Proof", "Qed",
-    "Require", "Import", "From", "Open", "Scope", "Module", "End", "Section", "Variable", "Axiom",
-    "Parameter", "Check", "Print", "Eval", "Compute",
-    // Lean 4 keywords
-    "def", "theorem", "lemma", "structure", "inductive", "class", "instance", "namespace", "open",
-    "import", "do", "by", "have", "show", "from", "true", "false", "while", "break", "continue",
-    "mut", "abbrev", "opaque", "axiom", "partial", "unsafe", "private", "protected", "Sort",
-    // Reserved prelude symbols
-    "WasmI32", "WasmI64", "WasmRes", "Trap", "Ok", "Err", "Effects", "EffectsContract", "StateM",
-    "StateResM", "WitResult", "WitOk", "WitErr", "eff", "fuel", "fuel_rec", "list", "option",
-    "string", "unit", "bool", "nat", "Some", "None",
+    "Axiom", "Check", "Compute", "Definition", "Effects", "EffectsContract", "End", "Err", "Eval",
+    "Fixpoint", "From", "IF", "Import", "Inductive", "Lemma", "Module", "None", "Ok", "Open",
+    "Parameter", "Print", "Proof", "Prop", "Qed", "Record", "Require", "Scope", "Section", "Set",
+    "Some", "Sort", "StateM", "StateResM", "Theorem", "Trap", "Type", "Variable", "WasmI32",
+    "WasmI64", "WasmRes", "WitErr", "WitOk", "WitResult", "abbrev", "as", "at", "axiom", "bool",
+    "break", "by", "class", "cofix", "continue", "def", "do", "eff", "else", "end", "exists",
+    "exists2", "false", "fix", "for", "forall", "from", "fuel", "fuel_rec", "fun", "have", "if",
+    "import", "in", "inductive", "instance", "lemma", "let", "list", "match", "mod", "mut",
+    "namespace", "nat", "opaque", "open", "option", "partial", "private", "protected", "return",
+    "show", "string", "structure", "then", "theorem", "true", "unit", "unsafe", "using", "where",
+    "while", "with",
 ];
 
 /// Sanitizes a Wasm/WIT identifier and escapes reserved Rocq, Lean 4, and prelude names.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(lambda::ir::sanitize_ident("foo-bar"), "foo_bar");
+/// assert_eq!(lambda::ir::sanitize_ident("match"), "w_match");
+/// ```
 #[must_use]
 pub fn sanitize_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -620,7 +625,7 @@ pub fn sanitize_ident(raw: &str) -> String {
     if out.is_empty() {
         return "_unnamed".to_string();
     }
-    if RESERVED_IDENTS.contains(&out.as_str()) {
+    if RESERVED_IDENTS.binary_search(&out.as_str()).is_ok() {
         format!("w_{out}")
     } else {
         out
@@ -663,6 +668,7 @@ mod tests {
 
     #[test]
     fn sanitize_ident_normalizes_and_escapes_keywords() {
+        assert!(RESERVED_IDENTS.is_sorted(), "RESERVED_IDENTS must stay sorted for binary_search");
         assert_eq!(sanitize_ident("can_withdraw"), "can_withdraw");
         assert_eq!(sanitize_ident("db/load-account.v1"), "db_load_account_v1");
         assert_eq!(sanitize_ident("0abc"), "_0abc");

@@ -20,10 +20,11 @@ Definition can_withdraw (acct : Account) (amt : WasmI64) : WasmI32 :=
 
 Definition withdraw (eff : Effects) (acct_id : WasmI64) (amt : WasmI64) : WasmI64 :=
   let res_0 : Account := (load_account eff acct_id) in
-  (if wasm_truth ((can_withdraw res_0 amt)) then
-    let new_bal_1 : WasmI64 := (bv_sub ((balance res_0)) amt) in
-    let _res_2 : WasmI32 := (save_balance eff acct_id new_bal_1) in
-    new_bal_1
+  let res_1 : WasmI32 := (can_withdraw res_0 amt) in
+  (if wasm_truth (res_1) then
+    let new_bal_2 : WasmI64 := (bv_sub ((balance res_0)) amt) in
+    let _res_3 : WasmI32 := (save_balance eff acct_id new_bal_2) in
+    new_bal_2
   else
     (i64_of_Z (-1))).
 

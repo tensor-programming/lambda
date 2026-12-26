@@ -422,10 +422,7 @@ fn emits_stateless_and_stateful_effect_contracts_in_rocq() {
         .expect("stateful_bank.contracts should apply");
     let stateful_rocq = emit_rocq_with_options(
         &stateful,
-        RocqOptions {
-            standalone: false,
-            effects: EffectEncoding::Stateful,
-        },
+        RocqOptions::new().with_effects(EffectEncoding::Stateful),
     );
     assert!(stateful_rocq.contains("Record Effects (S : Type) := mk_Effects {"));
     assert!(stateful_rocq.contains("Record EffectsContract (S : Type) (eff : Effects S) : Prop"));

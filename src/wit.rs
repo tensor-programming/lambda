@@ -12,16 +12,20 @@ use crate::ir::{EffectDecl, FieldDef, Module, NameScope, StructDef, Ty, VariantC
 /// Parses a standalone `.wit` document into a validated [`Module`] containing
 /// its records, variants, and interface functions (as [`EffectDecl`]s).
 ///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), lambda::TranspileError> {
+/// let module = lambda::parse_wit("interface demo { ping: func(x: u32) -> bool; }")?;
+/// assert_eq!(module.effects.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Errors
-/// Returns [`TranspileError::InvalidIr`] on syntax errors or unknown type references.
+/// Returns [`TranspileError::InvalidIr`] on syntax errors, duplicate type names, or unknown type references.
 pub fn parse_wit(source: &str) -> Result<Module, TranspileError> {
-    let mut module = Module {
-        structs: Vec::new(),
-        variants: Vec::new(),
-        effects: Vec::new(),
-        functions: Vec::new(),
-        exports: Vec::new(),
-    };
+    let mut module = Module::default();
     merge_wit(&mut module, source)?;
     crate::check::validate_module(&module)?;
     Ok(module)
@@ -38,8 +42,7 @@ pub fn parse_wit(source: &str) -> Result<Module, TranspileError> {
 pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError> {
     let tokens = tokenize(source)?;
     let mut parser = WitParser {
-        tokens,
-        pos: 0,
+        tokens: tokens.into_iter().peekable(),
         raw_items: Vec::new(),
     };
     parser.parse_document()?;
@@ -64,20 +67,35 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
         eff_scope.fresh_unique(&e.name);
     }
 
-    // Pass 1: register raw type names -> sanitized IR names.
+    // Pass 1: register raw type names -> sanitized IR names (reject duplicates fail-closed).
     let mut raw_types: HashMap<String, WitRawKind> = HashMap::new();
     let mut alias_order: Vec<String> = Vec::new();
     for item in &parser.raw_items {
         match item {
             RawItem::Record { name, .. } => {
+                if raw_types.contains_key(name) {
+                    return Err(TranspileError::InvalidIr(format!(
+                        "duplicate wit type '{name}'"
+                    )));
+                }
                 let ir_name = type_scope.fresh_unique(name);
                 raw_types.insert(name.clone(), WitRawKind::Record(ir_name));
             }
             RawItem::Variant { name, .. } | RawItem::Enum { name, .. } => {
+                if raw_types.contains_key(name) {
+                    return Err(TranspileError::InvalidIr(format!(
+                        "duplicate wit type '{name}'"
+                    )));
+                }
                 let ir_name = type_scope.fresh_unique(name);
                 raw_types.insert(name.clone(), WitRawKind::Variant(ir_name));
             }
             RawItem::TypeAlias { name, ty } => {
+                if raw_types.contains_key(name) {
+                    return Err(TranspileError::InvalidIr(format!(
+                        "duplicate wit type '{name}'"
+                    )));
+                }
                 raw_types.insert(name.clone(), WitRawKind::Alias(ty.clone()));
                 alias_order.push(name.clone());
             }
@@ -97,7 +115,9 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
         match item {
             RawItem::Record { name, fields } => {
                 let Some(WitRawKind::Record(ir_name)) = raw_types.get(name) else {
-                    unreachable!();
+                    return Err(TranspileError::InvalidIr(format!(
+                        "missing wit record registration for '{name}'"
+                    )));
                 };
                 let mut ir_fields = Vec::with_capacity(fields.len());
                 for (fname, fty) in fields {
@@ -114,7 +134,9 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
             }
             RawItem::Variant { name, cases } => {
                 let Some(WitRawKind::Variant(ir_name)) = raw_types.get(name) else {
-                    unreachable!();
+                    return Err(TranspileError::InvalidIr(format!(
+                        "missing wit variant registration for '{name}'"
+                    )));
                 };
                 let mut case_scope = NameScope::new();
                 let mut ir_cases = Vec::with_capacity(cases.len());
@@ -133,7 +155,9 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
             }
             RawItem::Enum { name, cases } => {
                 let Some(WitRawKind::Variant(ir_name)) = raw_types.get(name) else {
-                    unreachable!();
+                    return Err(TranspileError::InvalidIr(format!(
+                        "missing wit enum registration for '{name}'"
+                    )));
                 };
                 let mut case_scope = NameScope::new();
                 let ir_cases = cases
@@ -182,14 +206,21 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
         }
     }
 
-    // Detect recursive records/variants.
-    let struct_names: HashSet<String> = new_structs.iter().map(|s| s.name.clone()).collect();
+    // Detect recursive records/variants using O(1) map lookups and zero-alloc visit keys.
+    let struct_map: HashMap<&str, &StructDef> = new_structs
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let variant_map: HashMap<&str, &VariantDef> = new_variants
+        .iter()
+        .map(|v| (v.name.as_str(), v))
+        .collect();
     let recursive_flags: Vec<bool> = new_structs
         .iter()
         .map(|st| {
             st.fields
                 .iter()
-                .any(|f| ty_refs_struct(&f.ty, &st.name, &struct_names, &new_structs, &new_variants))
+                .any(|f| ty_refs_struct(&f.ty, &st.name, &struct_map, &variant_map))
         })
         .collect();
     for (st, is_rec) in new_structs.iter_mut().zip(recursive_flags) {
@@ -201,61 +232,60 @@ pub fn merge_wit(module: &mut Module, source: &str) -> Result<(), TranspileError
     Ok(())
 }
 
-fn ty_refs_struct(
-    ty: &Ty,
-    target: &str,
-    known_structs: &HashSet<String>,
-    structs: &[StructDef],
-    variants: &[VariantDef],
-) -> bool {
-    let mut visited = HashSet::new();
-    ty_reaches(ty, target, known_structs, structs, variants, &mut visited)
+#[derive(Hash, PartialEq, Eq)]
+enum VisitKey<'a> {
+    Struct(&'a str),
+    Variant(&'a str),
 }
 
-fn ty_reaches(
-    ty: &Ty,
+fn ty_refs_struct<'a>(
+    ty: &'a Ty,
     target: &str,
-    known_structs: &HashSet<String>,
-    structs: &[StructDef],
-    variants: &[VariantDef],
-    visited: &mut HashSet<String>,
+    structs: &HashMap<&'a str, &'a StructDef>,
+    variants: &HashMap<&'a str, &'a VariantDef>,
+) -> bool {
+    let mut visited = HashSet::new();
+    ty_reaches(ty, target, structs, variants, &mut visited)
+}
+
+fn ty_reaches<'a>(
+    ty: &'a Ty,
+    target: &str,
+    structs: &HashMap<&'a str, &'a StructDef>,
+    variants: &HashMap<&'a str, &'a VariantDef>,
+    visited: &mut HashSet<VisitKey<'a>>,
 ) -> bool {
     match ty {
         Ty::Struct(name) => {
             if name == target {
                 return true;
             }
-            if !known_structs.contains(name) || !visited.insert(name.clone()) {
+            if !visited.insert(VisitKey::Struct(name.as_str())) {
                 return false;
             }
-            structs
-                .iter()
-                .find(|s| s.name == *name)
-                .is_some_and(|s| {
-                    s.fields
-                        .iter()
-                        .any(|f| ty_reaches(&f.ty, target, known_structs, structs, variants, visited))
-                })
+            structs.get(name.as_str()).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| ty_reaches(&f.ty, target, structs, variants, visited))
+            })
         }
         Ty::Variant(name) => {
-            if !visited.insert(format!("v:{name}")) {
+            if !visited.insert(VisitKey::Variant(name.as_str())) {
                 return false;
             }
-            variants
-                .iter()
-                .find(|v| v.name == *name)
-                .is_some_and(|v| {
-                    v.cases.iter().filter_map(|c| c.payload.as_ref()).any(|pt| {
-                        ty_reaches(pt, target, known_structs, structs, variants, visited)
-                    })
-                })
+            variants.get(name.as_str()).is_some_and(|v| {
+                v.cases
+                    .iter()
+                    .filter_map(|c| c.payload.as_ref())
+                    .any(|pt| ty_reaches(pt, target, structs, variants, visited))
+            })
         }
         Ty::Array(inner) | Ty::Option(inner) => {
-            ty_reaches(inner, target, known_structs, structs, variants, visited)
+            ty_reaches(inner, target, structs, variants, visited)
         }
         Ty::Result { ok, err } => {
-            ty_reaches(ok, target, known_structs, structs, variants, visited)
-                || ty_reaches(err, target, known_structs, structs, variants, visited)
+            ty_reaches(ok, target, structs, variants, visited)
+                || ty_reaches(err, target, structs, variants, visited)
         }
         Ty::I32 | Ty::I64 | Ty::Bool | Ty::Unit | Ty::String => false,
     }
@@ -464,24 +494,19 @@ fn tokenize(source: &str) -> Result<Vec<Tok>, TranspileError> {
 }
 
 struct WitParser {
-    tokens: Vec<Tok>,
-    pos: usize,
+    tokens: std::iter::Peekable<std::vec::IntoIter<Tok>>,
     raw_items: Vec<RawItem>,
 }
 
 impl WitParser {
-    fn peek(&self) -> Option<&Tok> {
-        self.tokens.get(self.pos)
+    fn peek(&mut self) -> Option<&Tok> {
+        self.tokens.peek()
     }
 
     fn next(&mut self) -> Result<Tok, TranspileError> {
-        let tok = self
-            .tokens
-            .get(self.pos)
-            .cloned()
-            .ok_or_else(|| TranspileError::InvalidIr("unexpected end of wit input".to_string()))?;
-        self.pos += 1;
-        Ok(tok)
+        self.tokens
+            .next()
+            .ok_or_else(|| TranspileError::InvalidIr("unexpected end of wit input".to_string()))
     }
 
     fn expect(&mut self, expected: &Tok) -> Result<(), TranspileError> {
@@ -508,16 +533,14 @@ impl WitParser {
         while let Some(tok) = self.peek() {
             match tok {
                 Tok::Ident(kw) if kw == "package" => {
-                    while let Some(t) = self.peek() {
-                        let done = matches!(t, Tok::Semi);
-                        self.pos += 1;
-                        if done {
+                    for t in self.tokens.by_ref() {
+                        if matches!(t, Tok::Semi) {
                             break;
                         }
                     }
                 }
                 Tok::Ident(kw) if kw == "interface" => {
-                    self.pos += 1;
+                    let _ = self.tokens.next();
                     let iface_name = self.expect_ident()?;
                     self.expect(&Tok::LBrace)?;
                     while !matches!(self.peek(), Some(Tok::RBrace)) {
@@ -546,7 +569,7 @@ impl WitParser {
                     let fty = self.parse_ty()?;
                     fields.push((fname, fty));
                     if matches!(self.peek(), Some(Tok::Comma)) {
-                        self.pos += 1;
+                        let _ = self.tokens.next();
                     }
                 }
                 self.expect(&Tok::RBrace)?;
@@ -559,7 +582,7 @@ impl WitParser {
                 while !matches!(self.peek(), Some(Tok::RBrace)) {
                     let cname = self.expect_ident()?;
                     let payload = if matches!(self.peek(), Some(Tok::LParen)) {
-                        self.pos += 1;
+                        let _ = self.tokens.next();
                         let ty = self.parse_ty()?;
                         self.expect(&Tok::RParen)?;
                         Some(ty)
@@ -568,7 +591,7 @@ impl WitParser {
                     };
                     cases.push((cname, payload));
                     if matches!(self.peek(), Some(Tok::Comma)) {
-                        self.pos += 1;
+                        let _ = self.tokens.next();
                     }
                 }
                 self.expect(&Tok::RBrace)?;
@@ -581,7 +604,7 @@ impl WitParser {
                 while !matches!(self.peek(), Some(Tok::RBrace)) {
                     cases.push(self.expect_ident()?);
                     if matches!(self.peek(), Some(Tok::Comma)) {
-                        self.pos += 1;
+                        let _ = self.tokens.next();
                     }
                 }
                 self.expect(&Tok::RBrace)?;
@@ -594,12 +617,12 @@ impl WitParser {
                 self.expect(&Tok::Semi)?;
                 self.raw_items.push(RawItem::TypeAlias { name, ty });
             }
-            func_name => {
+            _ => {
                 self.expect(&Tok::Colon)?;
                 let kw = self.expect_ident()?;
                 if kw != "func" {
                     return Err(TranspileError::InvalidIr(format!(
-                        "wit syntax error: expected 'func' after '{func_name}:', got '{kw}'"
+                        "wit syntax error: expected 'func' after '{head}:', got '{kw}'"
                     )));
                 }
                 self.expect(&Tok::LParen)?;
@@ -610,12 +633,12 @@ impl WitParser {
                     let pty = self.parse_ty()?;
                     params.push((pname, pty));
                     if matches!(self.peek(), Some(Tok::Comma)) {
-                        self.pos += 1;
+                        let _ = self.tokens.next();
                     }
                 }
                 self.expect(&Tok::RParen)?;
                 let result = if matches!(self.peek(), Some(Tok::Arrow)) {
-                    self.pos += 1;
+                    let _ = self.tokens.next();
                     Some(self.parse_ty()?)
                 } else {
                     None
@@ -623,7 +646,7 @@ impl WitParser {
                 self.expect(&Tok::Semi)?;
                 self.raw_items.push(RawItem::Func {
                     interface: interface.to_string(),
-                    name: func_name.to_string(),
+                    name: head,
                     params,
                     result,
                 });
@@ -654,10 +677,10 @@ impl WitParser {
                         err: Box::new(RawTy::Unit),
                     });
                 }
-                self.pos += 1;
+                let _ = self.tokens.next();
                 let first = self.parse_ty()?;
                 let second = if matches!(self.peek(), Some(Tok::Comma)) {
-                    self.pos += 1;
+                    let _ = self.tokens.next();
                     self.parse_ty()?
                 } else {
                     RawTy::Unit
@@ -718,5 +741,8 @@ mod tests {
 
         let cyclic = "interface x { type a = b; type b = a; }";
         assert!(parse_wit(cyclic).is_err());
+
+        let dup = "interface x { record foo { a: u32 } enum foo { bar } }";
+        assert!(parse_wit(dup).is_err());
     }
 }

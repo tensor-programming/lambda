@@ -28,6 +28,18 @@ use crate::ir::{
 
 /// Parses WebAssembly text format (`.wat`) and lifts it into the typed IR.
 ///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), lambda::TranspileError> {
+/// let wat = r#"(module (func (export "inc") (param i32) (result i32)
+///   (i32.add (local.get 0) (i32.const 1))))"#;
+/// let module = lambda::lift_wat(wat)?;
+/// assert_eq!(module.functions.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Errors
 /// Returns [`TranspileError::WatParse`] if the `.wat` syntax is invalid, or any error
 /// from [`lift_wasm`].
@@ -161,7 +173,7 @@ pub fn lift_wasm(bytes: &[u8]) -> Result<Module, TranspileError> {
             .functions
             .get(&func_idx)
             .cloned()
-            .unwrap_or_else(|| imp_name.clone());
+            .unwrap_or(imp_name);
         let name = ctx.func_scope.fresh_unique(&raw_name);
         let params = sig
             .params
@@ -563,12 +575,23 @@ impl ModuleContext {
         }
 
         // Detect recursive structs (direct or mutual via Struct/Array/Option/Variant).
-        let structs_snapshot = self.structs.clone();
-        let variants_snapshot = self.variants.clone();
-        for st in &mut self.structs {
-            if struct_is_recursive(&st.name, &structs_snapshot, &variants_snapshot) {
-                st.is_recursive = true;
-            }
+        let struct_map: HashMap<&str, &StructDef> = self
+            .structs
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+        let variant_map: HashMap<&str, &VariantDef> = self
+            .variants
+            .iter()
+            .map(|v| (v.name.as_str(), v))
+            .collect();
+        let rec_flags: Vec<bool> = self
+            .structs
+            .iter()
+            .map(|st| struct_is_recursive(&st.name, &struct_map, &variant_map))
+            .collect();
+        for (st, is_rec) in self.structs.iter_mut().zip(rec_flags) {
+            st.is_recursive = is_rec;
         }
         // Keep `type_entries` structs synchronized with `is_recursive`.
         let rec_names: HashSet<&str> = self
@@ -715,7 +738,7 @@ fn lift_ref_using_table(
     ref_ty: RefType,
     raw_types: &[RawTypeDef],
     type_ir_names: &[Option<String>],
-    is_variant_base: &dyn Fn(u32) -> bool,
+    is_variant_base: &impl Fn(u32) -> bool,
 ) -> Result<Ty, TranspileError> {
     let idx = ref_ty
         .type_index()
@@ -731,7 +754,7 @@ fn lift_ref_using_table(
         }) => {
             let name = type_ir_names[idx as usize]
                 .clone()
-                .expect("struct/variant has name");
+                .expect("BUG: Pass 1 assigns an IR name to every RawTypeKind::Struct");
             if is_variant_base(idx) {
                 Ty::Variant(name)
             } else {
@@ -786,9 +809,19 @@ fn lift_ref_using_table(
     }
 }
 
-fn struct_is_recursive(target: &str, structs: &[StructDef], variants: &[VariantDef]) -> bool {
+#[derive(Hash, PartialEq, Eq)]
+enum VisitKey<'a> {
+    Struct(&'a str),
+    Variant(&'a str),
+}
+
+fn struct_is_recursive<'a>(
+    target: &str,
+    structs: &HashMap<&'a str, &'a StructDef>,
+    variants: &HashMap<&'a str, &'a VariantDef>,
+) -> bool {
     let mut visited = HashSet::new();
-    let Some(start) = structs.iter().find(|s| s.name == target) else {
+    let Some(start) = structs.get(target) else {
         return false;
     };
     start
@@ -797,32 +830,32 @@ fn struct_is_recursive(target: &str, structs: &[StructDef], variants: &[VariantD
         .any(|f| ty_reaches(&f.ty, target, structs, variants, &mut visited))
 }
 
-fn ty_reaches(
-    ty: &Ty,
+fn ty_reaches<'a>(
+    ty: &'a Ty,
     target: &str,
-    structs: &[StructDef],
-    variants: &[VariantDef],
-    visited: &mut HashSet<String>,
+    structs: &HashMap<&'a str, &'a StructDef>,
+    variants: &HashMap<&'a str, &'a VariantDef>,
+    visited: &mut HashSet<VisitKey<'a>>,
 ) -> bool {
     match ty {
         Ty::Struct(name) => {
             if name == target {
                 return true;
             }
-            if !visited.insert(name.clone()) {
+            if !visited.insert(VisitKey::Struct(name.as_str())) {
                 return false;
             }
-            structs.iter().find(|s| s.name == *name).is_some_and(|s| {
+            structs.get(name.as_str()).is_some_and(|s| {
                 s.fields
                     .iter()
                     .any(|f| ty_reaches(&f.ty, target, structs, variants, visited))
             })
         }
         Ty::Variant(name) => {
-            if !visited.insert(format!("v:{name}")) {
+            if !visited.insert(VisitKey::Variant(name.as_str())) {
                 return false;
             }
-            variants.iter().find(|v| v.name == *name).is_some_and(|v| {
+            variants.get(name.as_str()).is_some_and(|v| {
                 v.cases
                     .iter()
                     .filter_map(|c| c.payload.as_ref())
@@ -3208,33 +3241,39 @@ fn collect_direct_calls(expr: &Expr, out: &mut HashSet<String>) {
 }
 
 fn detect_recursion(functions: &mut [FuncDef]) {
-    let mut call_graph: HashMap<String, HashSet<String>> = HashMap::with_capacity(functions.len());
+    let name_to_idx: HashMap<&str, usize> = functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(functions.len());
+    let mut callees = HashSet::new();
     for func in functions.iter() {
-        let mut callees = HashSet::new();
+        callees.clear();
         collect_direct_calls(&func.body, &mut callees);
-        call_graph.insert(func.name.clone(), callees);
+        adj.push(
+            callees
+                .iter()
+                .filter_map(|name| name_to_idx.get(name.as_str()).copied())
+                .collect(),
+        );
     }
 
-    for func in functions.iter_mut() {
-        let mut visited = HashSet::new();
-        let mut stack: Vec<String> = call_graph
-            .get(&func.name)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+    let mut visited = vec![false; functions.len()];
+    let mut stack = Vec::new();
+    for (start, func) in functions.iter_mut().enumerate() {
+        visited.fill(false);
+        stack.clear();
+        stack.extend_from_slice(&adj[start]);
         let mut recursive = false;
         while let Some(node) = stack.pop() {
-            if node == func.name {
+            if node == start {
                 recursive = true;
                 break;
             }
-            if visited.insert(node.clone())
-                && let Some(next) = call_graph.get(&node)
-            {
-                for n in next {
-                    stack.push(n.clone());
-                }
+            if !visited[node] {
+                visited[node] = true;
+                stack.extend_from_slice(&adj[node]);
             }
         }
         if recursive {

@@ -45,8 +45,8 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().is_none() {
         return Err(
             "usage: lambda <input.wat|input.wasm|input.wit> [--wit <file.wit>] [--contracts <file.contracts>] [--effects stateless|stateful] [--target sexp|lean|rocq|all] [-o <out_dir>] [--standalone] [--emit-prelude]"
                 .to_string(),
@@ -62,41 +62,35 @@ fn run() -> Result<(), String> {
     let mut standalone = false;
     let mut emit_prelude = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--target" => {
-                i += 1;
                 let value = args
-                    .get(i)
+                    .next()
                     .ok_or_else(|| "missing value for --target".to_string())?;
                 target = value.parse()?;
             }
             "--wit" => {
-                i += 1;
                 let value = args
-                    .get(i)
+                    .next()
                     .ok_or_else(|| "missing value for --wit".to_string())?;
                 wit_path = Some(PathBuf::from(value));
             }
             "--contracts" => {
-                i += 1;
                 let value = args
-                    .get(i)
+                    .next()
                     .ok_or_else(|| "missing value for --contracts".to_string())?;
                 contracts_path = Some(PathBuf::from(value));
             }
             "--effects" => {
-                i += 1;
                 let value = args
-                    .get(i)
+                    .next()
                     .ok_or_else(|| "missing value for --effects".to_string())?;
-                effect_encoding = value.parse()?;
+                effect_encoding = value.parse().map_err(|e| format!("{e}"))?;
             }
             "-o" | "--out-dir" => {
-                i += 1;
                 let value = args
-                    .get(i)
+                    .next()
                     .ok_or_else(|| "missing value for -o".to_string())?;
                 out_dir = Some(PathBuf::from(value));
             }
@@ -105,7 +99,6 @@ fn run() -> Result<(), String> {
             other if input.is_none() => input = Some(PathBuf::from(other)),
             other => return Err(format!("unexpected argument '{other}'")),
         }
-        i += 1;
     }
 
     let input_path = input.ok_or_else(|| "missing input file path".to_string())?;
@@ -145,10 +138,9 @@ fn run() -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("module");
 
-    let rocq_opts = RocqOptions {
-        standalone,
-        effects: effect_encoding,
-    };
+    let rocq_opts = RocqOptions::new()
+        .with_standalone(standalone)
+        .with_effects(effect_encoding);
     let render_rocq = |m| emit_rocq_with_options(m, rocq_opts);
 
     match (target, out_dir) {

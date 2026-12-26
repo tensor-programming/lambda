@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors produced when parsing, validating, or lifting WebAssembly into the typed IR.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TranspileError {
     /// Failed to parse WebAssembly text format (`.wat`).
     #[error("wat parse error: {0}")]

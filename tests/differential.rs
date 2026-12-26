@@ -33,6 +33,7 @@ impl TempDir {
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = PathBuf::from("target").join(format!("{prefix}_{pid}_{id}"));
+        // Best-effort cleanup of any stale temp directory before creating a fresh one.
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
@@ -41,6 +42,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        // Best-effort cleanup; ignore if already absent or temporarily locked on Windows.
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -112,6 +114,7 @@ fn coq_expect_res_i32(call: &str, expected: Outcome) -> String {
         Outcome::Trap(EvalTrap::CastFailure) => {
             format!("match {call} with Err TrapCastFailure => true | _ => false end")
         }
+        Outcome::Trap(other) => panic!("unhandled trap variant in differential check: {other}"),
         Outcome::I64(_) => panic!("unexpected i64 for res i32"),
     }
 }
@@ -981,10 +984,7 @@ process.stdout.write(JSON.stringify(out));
 
     let generated = emit_rocq_with_options(
         &module,
-        RocqOptions {
-            standalone: false,
-            effects: EffectEncoding::Stateful,
-        },
+        RocqOptions::new().with_effects(EffectEncoding::Stateful),
     );
     run_coq_checks(&dir, "stateful_bank", &generated, &coq_checks);
 }
@@ -1089,10 +1089,7 @@ fn differential_internal_and_imported_calls_keep_wasm_order() {
 
     let generated = emit_rocq_with_options(
         &module,
-        RocqOptions {
-            standalone: false,
-            effects: EffectEncoding::Stateful,
-        },
+        RocqOptions::new().with_effects(EffectEncoding::Stateful),
     );
     // Record the call sequence in the decimal digits of the state.
     let check = "let eff : Effects (Z * Z) := mk_Effects

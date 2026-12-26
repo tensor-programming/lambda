@@ -1,14 +1,32 @@
 //! Lean 4 code emitter for the strongly-typed functional IR.
 
 use std::collections::HashSet;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 use crate::ir::{BinOp, Expr, Module, TrapKind, Ty, UnOp, sanitize_ident};
+
+struct LeanTy<'a>(&'a Ty);
+
+impl fmt::Display for LeanTy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Ty::I32 => f.write_str("WasmI32"),
+            Ty::I64 => f.write_str("WasmI64"),
+            Ty::Bool => f.write_str("Bool"),
+            Ty::Unit => f.write_str("Unit"),
+            Ty::String => f.write_str("String"),
+            Ty::Array(elem) => write!(f, "(List {})", Self(elem)),
+            Ty::Option(inner) => write!(f, "(Option {})", Self(inner)),
+            Ty::Result { ok, err } => write!(f, "(Except {} {})", Self(err), Self(ok)),
+            Ty::Struct(name) | Ty::Variant(name) => f.write_str(&sanitize_ident(name)),
+        }
+    }
+}
 
 /// Emits `module` as a self-contained Lean 4 source file.
 #[must_use]
 pub fn emit_lean(module: &Module) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(512 + module.functions.len() * 256);
     let effectful_funcs: HashSet<&str> = module
         .functions
         .iter()
@@ -112,18 +130,8 @@ pub fn emit_lean(module: &Module) -> String {
     out
 }
 
-fn ty_lean(ty: &Ty) -> String {
-    match ty {
-        Ty::I32 => "WasmI32".to_string(),
-        Ty::I64 => "WasmI64".to_string(),
-        Ty::Bool => "Bool".to_string(),
-        Ty::Unit => "Unit".to_string(),
-        Ty::String => "String".to_string(),
-        Ty::Array(elem) => format!("(List {})", ty_lean(elem)),
-        Ty::Option(inner) => format!("(Option {})", ty_lean(inner)),
-        Ty::Result { ok, err } => format!("(Except {} {})", ty_lean(err), ty_lean(ok)),
-        Ty::Struct(name) | Ty::Variant(name) => sanitize_ident(name),
-    }
+fn ty_lean(ty: &Ty) -> LeanTy<'_> {
+    LeanTy(ty)
 }
 
 fn indent(out: &mut String, spaces: usize) {
@@ -164,30 +172,26 @@ fn write_expr(out: &mut String, expr: &Expr, effectful: &HashSet<&str>, spaces: 
         }
         Expr::UnOp { op, operand } => {
             indent(out, spaces);
-            match op {
+            let helper = match op {
                 UnOp::Eqz(_) => {
                     out.push_str("(wasmBool (");
                     write_expr(out, operand, effectful, 0);
                     out.push_str(" == 0))");
+                    return;
                 }
-                other => {
-                    let helper = match other {
-                        UnOp::Clz(_) => "wasmClz",
-                        UnOp::Ctz(_) => "wasmCtz",
-                        UnOp::Popcnt(_) => "wasmPopcnt",
-                        UnOp::WrapI64 => "wasmWrapI64",
-                        UnOp::ExtendI32S => "wasmExtendI32S",
-                        UnOp::ExtendI32U => "wasmExtendI32U",
-                        UnOp::Extend8S(_) => "wasmExtend8S",
-                        UnOp::Extend16S(_) => "wasmExtend16S",
-                        UnOp::Extend32S => "wasmExtend32S",
-                        UnOp::Eqz(_) => unreachable!(),
-                    };
-                    let _ = write!(out, "({helper} ");
-                    write_arg(out, operand, effectful);
-                    out.push(')');
-                }
-            }
+                UnOp::Clz(_) => "wasmClz",
+                UnOp::Ctz(_) => "wasmCtz",
+                UnOp::Popcnt(_) => "wasmPopcnt",
+                UnOp::WrapI64 => "wasmWrapI64",
+                UnOp::ExtendI32S => "wasmExtendI32S",
+                UnOp::ExtendI32U => "wasmExtendI32U",
+                UnOp::Extend8S(_) => "wasmExtend8S",
+                UnOp::Extend16S(_) => "wasmExtend16S",
+                UnOp::Extend32S => "wasmExtend32S",
+            };
+            let _ = write!(out, "({helper} ");
+            write_arg(out, operand, effectful);
+            out.push(')');
         }
         Expr::If {
             cond,
@@ -514,64 +518,57 @@ fn write_arg(out: &mut String, expr: &Expr, effectful: &HashSet<&str>) {
 }
 
 fn write_binop(out: &mut String, op: BinOp, lhs: &Expr, rhs: &Expr, effectful: &HashSet<&str>) {
-    let infix = match op {
-        BinOp::Add => Some("+"),
-        BinOp::Sub => Some("-"),
-        BinOp::Mul => Some("*"),
-        BinOp::DivS
-        | BinOp::DivU
-        | BinOp::RemS
-        | BinOp::RemU
-        | BinOp::And
-        | BinOp::Or
-        | BinOp::Xor
-        | BinOp::Shl
-        | BinOp::ShrS
-        | BinOp::ShrU
-        | BinOp::Rotl
-        | BinOp::Rotr => None,
-        BinOp::Eq => Some("=="),
-        BinOp::Ne => Some("!="),
-        BinOp::LtS | BinOp::LtU => Some("<"),
-        BinOp::LeS | BinOp::LeU => Some("<="),
-        BinOp::GtS | BinOp::GtU => Some(">"),
-        BinOp::GeS | BinOp::GeU => Some(">="),
+    enum LeanOp {
+        Infix(&'static str),
+        Cmp(&'static str),
+        Helper(&'static str),
+    }
+
+    let form = match op {
+        BinOp::Add => LeanOp::Infix("+"),
+        BinOp::Sub => LeanOp::Infix("-"),
+        BinOp::Mul => LeanOp::Infix("*"),
+        BinOp::Eq => LeanOp::Cmp("=="),
+        BinOp::Ne => LeanOp::Cmp("!="),
+        BinOp::LtS | BinOp::LtU => LeanOp::Cmp("<"),
+        BinOp::LeS | BinOp::LeU => LeanOp::Cmp("<="),
+        BinOp::GtS | BinOp::GtU => LeanOp::Cmp(">"),
+        BinOp::GeS | BinOp::GeU => LeanOp::Cmp(">="),
+        BinOp::DivS => LeanOp::Helper("Int.tdiv"),
+        BinOp::DivU => LeanOp::Helper("Int.ediv"),
+        BinOp::RemS => LeanOp::Helper("Int.tmod"),
+        BinOp::RemU => LeanOp::Helper("Int.emod"),
+        BinOp::And => LeanOp::Helper("wasmAnd"),
+        BinOp::Or => LeanOp::Helper("wasmOr"),
+        BinOp::Xor => LeanOp::Helper("wasmXor"),
+        BinOp::Shl => LeanOp::Helper("wasmShl"),
+        BinOp::ShrS => LeanOp::Helper("wasmShrS"),
+        BinOp::ShrU => LeanOp::Helper("wasmShrU"),
+        BinOp::Rotl => LeanOp::Helper("wasmRotl"),
+        BinOp::Rotr => LeanOp::Helper("wasmRotr"),
     };
 
-    if let Some(sym) = infix {
-        if op.is_comparison() {
+    match form {
+        LeanOp::Cmp(sym) => {
             out.push_str("(wasmBool (");
             write_expr(out, lhs, effectful, 0);
             let _ = write!(out, " {sym} ");
             write_expr(out, rhs, effectful, 0);
             out.push_str("))");
-        } else {
+        }
+        LeanOp::Infix(sym) => {
             out.push('(');
             write_expr(out, lhs, effectful, 0);
             let _ = write!(out, " {sym} ");
             write_expr(out, rhs, effectful, 0);
             out.push(')');
         }
-    } else {
-        let helper = match op {
-            BinOp::DivS => "Int.tdiv",
-            BinOp::DivU => "Int.ediv",
-            BinOp::RemS => "Int.tmod",
-            BinOp::RemU => "Int.emod",
-            BinOp::And => "wasmAnd",
-            BinOp::Or => "wasmOr",
-            BinOp::Xor => "wasmXor",
-            BinOp::Shl => "wasmShl",
-            BinOp::ShrS => "wasmShrS",
-            BinOp::ShrU => "wasmShrU",
-            BinOp::Rotl => "wasmRotl",
-            BinOp::Rotr => "wasmRotr",
-            _ => unreachable!(),
-        };
-        let _ = write!(out, "({helper} ");
-        write_arg(out, lhs, effectful);
-        out.push(' ');
-        write_arg(out, rhs, effectful);
-        out.push(')');
+        LeanOp::Helper(helper) => {
+            let _ = write!(out, "({helper} ");
+            write_arg(out, lhs, effectful);
+            out.push(' ');
+            write_arg(out, rhs, effectful);
+            out.push(')');
+        }
     }
 }

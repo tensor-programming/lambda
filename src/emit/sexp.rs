@@ -1,13 +1,43 @@
 //! Homoiconic, strongly-typed Lisp-like S-expression emitter for the IR.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 use crate::ir::{BinOp, Expr, IntWidth, Module, TrapKind, Ty, UnOp};
 
+struct SexpTy<'a>(&'a Ty);
+
+impl fmt::Display for SexpTy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Ty::I32 => f.write_str("i32"),
+            Ty::I64 => f.write_str("i64"),
+            Ty::Bool => f.write_str("bool"),
+            Ty::Unit => f.write_str("unit"),
+            Ty::String => f.write_str("string"),
+            Ty::Array(elem) => write!(f, "(array {})", Self(elem)),
+            Ty::Option(inner) => write!(f, "(option {})", Self(inner)),
+            Ty::Result { ok, err } => write!(f, "(result {} {})", Self(ok), Self(err)),
+            Ty::Struct(name) => write!(f, "(ref {name})"),
+            Ty::Variant(name) => write!(f, "(variant-ref {name})"),
+        }
+    }
+}
+
 /// Emits `module` as a typed Lisp-like S-expression string.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), lambda::TranspileError> {
+/// let wat = r#"(module (func (export "id") (param i32) (result i32) (local.get 0)))"#;
+/// let module = lambda::lift_wat(wat)?;
+/// assert!(lambda::emit_sexp(&module).contains("(def id"));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn emit_sexp(module: &Module) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256 + module.functions.len() * 256);
     let _ = writeln!(out, "(module");
 
     for st in &module.structs {
@@ -85,19 +115,8 @@ pub fn emit_sexp(module: &Module) -> String {
     out
 }
 
-fn ty_sexp(ty: &Ty) -> String {
-    match ty {
-        Ty::I32 => "i32".to_string(),
-        Ty::I64 => "i64".to_string(),
-        Ty::Bool => "bool".to_string(),
-        Ty::Unit => "unit".to_string(),
-        Ty::String => "string".to_string(),
-        Ty::Array(elem) => format!("(array {})", ty_sexp(elem)),
-        Ty::Option(inner) => format!("(option {})", ty_sexp(inner)),
-        Ty::Result { ok, err } => format!("(result {} {})", ty_sexp(ok), ty_sexp(err)),
-        Ty::Struct(name) => format!("(ref {name})"),
-        Ty::Variant(name) => format!("(variant-ref {name})"),
-    }
+fn ty_sexp(ty: &Ty) -> SexpTy<'_> {
+    SexpTy(ty)
 }
 
 fn width_prefix(width: IntWidth) -> &'static str {
@@ -176,16 +195,22 @@ fn write_expr(out: &mut String, expr: &Expr, spaces: usize) {
         }
         Expr::UnOp { op, operand } => {
             let name = match op {
-                UnOp::Eqz(w) => format!("{}.eqz", width_prefix(*w)),
-                UnOp::Clz(w) => format!("{}.clz", width_prefix(*w)),
-                UnOp::Ctz(w) => format!("{}.ctz", width_prefix(*w)),
-                UnOp::Popcnt(w) => format!("{}.popcnt", width_prefix(*w)),
-                UnOp::WrapI64 => "i32.wrap_i64".to_string(),
-                UnOp::ExtendI32S => "i64.extend_i32_s".to_string(),
-                UnOp::ExtendI32U => "i64.extend_i32_u".to_string(),
-                UnOp::Extend8S(w) => format!("{}.extend8_s", width_prefix(*w)),
-                UnOp::Extend16S(w) => format!("{}.extend16_s", width_prefix(*w)),
-                UnOp::Extend32S => "i64.extend32_s".to_string(),
+                UnOp::Eqz(IntWidth::I32) => "i32.eqz",
+                UnOp::Eqz(IntWidth::I64) => "i64.eqz",
+                UnOp::Clz(IntWidth::I32) => "i32.clz",
+                UnOp::Clz(IntWidth::I64) => "i64.clz",
+                UnOp::Ctz(IntWidth::I32) => "i32.ctz",
+                UnOp::Ctz(IntWidth::I64) => "i64.ctz",
+                UnOp::Popcnt(IntWidth::I32) => "i32.popcnt",
+                UnOp::Popcnt(IntWidth::I64) => "i64.popcnt",
+                UnOp::WrapI64 => "i32.wrap_i64",
+                UnOp::ExtendI32S => "i64.extend_i32_s",
+                UnOp::ExtendI32U => "i64.extend_i32_u",
+                UnOp::Extend8S(IntWidth::I32) => "i32.extend8_s",
+                UnOp::Extend8S(IntWidth::I64) => "i64.extend8_s",
+                UnOp::Extend16S(IntWidth::I32) => "i32.extend16_s",
+                UnOp::Extend16S(IntWidth::I64) => "i64.extend16_s",
+                UnOp::Extend32S => "i64.extend32_s",
             };
             let _ = write!(out, "({name} ");
             write_expr(out, operand, 0);

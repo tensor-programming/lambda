@@ -4,6 +4,8 @@
 //! and against the generated Rocq/Coq formalization (`WasmBV.v`).
 
 use std::collections::HashMap;
+use std::fmt;
+use std::rc::Rc;
 
 use thiserror::Error;
 
@@ -11,6 +13,7 @@ use crate::ir::{BinOp, Expr, IntWidth, Module, TrapKind, UnOp};
 
 /// Runtime value produced by evaluating an IR expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Value {
     /// 32-bit WebAssembly integer (interpreted as signed or unsigned bit pattern).
     I32(i32),
@@ -46,6 +49,7 @@ pub enum Value {
 
 /// WebAssembly runtime trap raised during evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EvalTrap {
     /// Integer division or remainder by zero.
     DivByZero,
@@ -63,14 +67,30 @@ pub enum EvalTrap {
     CastFailure,
 }
 
+impl fmt::Display for EvalTrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::DivByZero => "division by zero",
+            Self::IntOverflow => "integer overflow",
+            Self::Unreachable => "unreachable",
+            Self::OutOfFuel => "out of fuel",
+            Self::OutOfBounds => "index out of bounds",
+            Self::NullRef => "null reference",
+            Self::CastFailure => "cast failure",
+        };
+        f.write_str(msg)
+    }
+}
+
 /// Default fuel used by [`eval_pure`] and [`eval_with_effects`].
 pub const DEFAULT_FUEL: usize = 10_000;
 
 /// Error returned by [`eval_pure`] or [`eval_with_effects`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvalError {
     /// The evaluated WebAssembly code trapped.
-    #[error("wasm trap: {0:?}")]
+    #[error("wasm trap: {0}")]
     Trap(EvalTrap),
 
     /// Requested function does not exist in the module.
@@ -92,9 +112,26 @@ pub enum EvalError {
 
 /// Evaluates a pure (non-effectful) function in `module`.
 ///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use lambda::eval::{Value, eval_pure};
+///
+/// let wat = r#"(module (func (export "add") (param i32 i32) (result i32)
+///   (i32.add (local.get 0) (local.get 1))))"#;
+/// let module = lambda::lift_wat(wat)?;
+/// let out = eval_pure(&module, "add", &[Value::I32(2), Value::I32(3)])?;
+/// assert_eq!(out, Value::I32(5));
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Errors
-/// Returns [`EvalError::Trap`] if the function traps, [`EvalError::UnhandledEffect`]
-/// if it attempts a host effect, or another [`EvalError`] variant on invalid state.
+/// Returns [`EvalError::Trap`] if execution traps, [`EvalError::UnhandledEffect`] if the
+/// function attempts a host effect, [`EvalError::UnknownFunction`] if `func_name` is missing,
+/// [`EvalError::TypeMismatch`] on argument/runtime type mismatch, or [`EvalError::UnboundVar`]
+/// on malformed IR.
 pub fn eval_pure(module: &Module, func_name: &str, args: &[Value]) -> Result<Value, EvalError> {
     eval_with_effects_and_fuel(module, func_name, args, DEFAULT_FUEL, &mut |name, _| {
         Err(EvalError::UnhandledEffect(name.to_string()))
@@ -104,7 +141,10 @@ pub fn eval_pure(module: &Module, func_name: &str, args: &[Value]) -> Result<Val
 /// Evaluates a pure (non-effectful) function in `module` with an explicit fuel bound.
 ///
 /// # Errors
-/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps.
+/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps,
+/// [`EvalError::UnhandledEffect`] if a host effect is invoked, [`EvalError::UnknownFunction`]
+/// if `func_name` is missing, [`EvalError::TypeMismatch`] on type mismatch, or
+/// [`EvalError::UnboundVar`] on malformed IR.
 pub fn eval_pure_with_fuel(
     module: &Module,
     func_name: &str,
@@ -119,7 +159,9 @@ pub fn eval_pure_with_fuel(
 /// Evaluates a function in `module`, dispatching imported host effects to `on_effect`.
 ///
 /// # Errors
-/// Returns [`EvalError::Trap`] if the function traps, or propagates errors from `on_effect`.
+/// Returns [`EvalError::Trap`] if execution traps, propagates any error returned by `on_effect`,
+/// or returns [`EvalError::UnknownFunction`], [`EvalError::TypeMismatch`], or
+/// [`EvalError::UnboundVar`] on invalid calls or malformed IR.
 pub fn eval_with_effects<F>(
     module: &Module,
     func_name: &str,
@@ -135,7 +177,9 @@ where
 /// Evaluates a function in `module` with explicit fuel and effect handler.
 ///
 /// # Errors
-/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps.
+/// Returns [`EvalError::Trap`] (including [`EvalTrap::OutOfFuel`]) if execution traps,
+/// propagates errors from `on_effect`, or returns [`EvalError::UnknownFunction`],
+/// [`EvalError::TypeMismatch`], or [`EvalError::UnboundVar`].
 pub fn eval_with_effects_and_fuel<F>(
     module: &Module,
     func_name: &str,
@@ -153,13 +197,17 @@ where
     env.call_func(func_name, args, fuel)
 }
 
+type VarEnv = Rc<HashMap<String, Value>>;
+type ContEnv<'a> = Rc<HashMap<String, Rc<ContClosure<'a>>>>;
+type LoopEnv<'a> = Rc<HashMap<String, Rc<LoopClosure<'a>>>>;
+
 #[derive(Clone)]
 struct ContClosure<'a> {
     params: Vec<String>,
     body: &'a Expr,
-    captured_vars: HashMap<String, Value>,
-    captured_conts: HashMap<String, ContClosure<'a>>,
-    captured_loops: HashMap<String, LoopClosure<'a>>,
+    captured_vars: VarEnv,
+    captured_conts: ContEnv<'a>,
+    captured_loops: LoopEnv<'a>,
 }
 
 #[derive(Clone)]
@@ -167,9 +215,9 @@ struct LoopClosure<'a> {
     name: String,
     params: Vec<String>,
     body: &'a Expr,
-    captured_vars: HashMap<String, Value>,
-    captured_conts: HashMap<String, ContClosure<'a>>,
-    captured_loops: HashMap<String, LoopClosure<'a>>,
+    captured_vars: VarEnv,
+    captured_conts: ContEnv<'a>,
+    captured_loops: LoopEnv<'a>,
 }
 
 struct EvalEnv<'m, 'f, F> {
@@ -212,24 +260,25 @@ where
         for ((pname, _), val) in func.params.iter().zip(args) {
             vars.insert(pname.clone(), val.clone());
         }
-        let conts = HashMap::new();
-        let loops = HashMap::new();
+        let vars = Rc::new(vars);
+        let conts = Rc::new(HashMap::new());
+        let loops = Rc::new(HashMap::new());
         self.eval_expr(&func.body, &vars, &conts, &loops, next_fuel, next_fuel)
     }
 
     fn eval_expr(
         &mut self,
         expr: &'m Expr,
-        vars: &HashMap<String, Value>,
-        conts: &HashMap<String, ContClosure<'m>>,
-        loops: &HashMap<String, LoopClosure<'m>>,
+        vars: &VarEnv,
+        conts: &ContEnv<'m>,
+        loops: &LoopEnv<'m>,
         fuel: usize,
         rec_fuel: usize,
     ) -> Result<Value, EvalError> {
         let mut cur_expr = expr;
-        let mut cur_vars = vars.clone();
-        let mut cur_conts = conts.clone();
-        let mut cur_loops = loops.clone();
+        let mut cur_vars = Rc::clone(vars);
+        let mut cur_conts = Rc::clone(conts);
+        let mut cur_loops = Rc::clone(loops);
         let mut cur_fuel = fuel;
 
         loop {
@@ -261,7 +310,7 @@ where
                         cur_fuel,
                         rec_fuel,
                     )?;
-                    cur_vars.insert(name.clone(), v);
+                    Rc::make_mut(&mut cur_vars).insert(name.clone(), v);
                     cur_expr = body;
                 }
                 Expr::Ok(inner) => {
@@ -388,7 +437,15 @@ where
                         cur_fuel,
                         rec_fuel,
                     )? {
-                        Value::Array(items) => Ok(Value::I32(items.len() as i32)),
+                        Value::Array(items) => {
+                            let len = u32::try_from(items.len()).map_err(|_| {
+                                EvalError::TypeMismatch(format!(
+                                    "array length {} exceeds u32::MAX",
+                                    items.len()
+                                ))
+                            })?;
+                            Ok(Value::I32(len as i32))
+                        }
                         other => Err(EvalError::TypeMismatch(format!(
                             "expected array, got {other:?}"
                         ))),
@@ -412,7 +469,7 @@ where
                         cur_expr = none_branch;
                     }
                     Value::Option(Some(v)) => {
-                        cur_vars.insert(some_var.clone(), *v);
+                        Rc::make_mut(&mut cur_vars).insert(some_var.clone(), *v);
                         cur_expr = some_branch;
                     }
                     other => {
@@ -516,7 +573,8 @@ where
                         payload,
                     } if variant == *variant_name => {
                         if case == *case_name {
-                            cur_vars.insert(bind_var.clone(), payload.map_or(Value::Unit, |p| *p));
+                            Rc::make_mut(&mut cur_vars)
+                                .insert(bind_var.clone(), payload.map_or(Value::Unit, |p| *p));
                             cur_expr = matched_branch;
                         } else {
                             cur_expr = fallback_branch;
@@ -602,20 +660,20 @@ where
                     body,
                     ..
                 } => {
-                    let closure = ContClosure {
+                    let closure = Rc::new(ContClosure {
                         params: params.iter().map(|(n, _)| n.clone()).collect(),
                         body: fun_body,
-                        captured_vars: cur_vars.clone(),
-                        captured_conts: cur_conts.clone(),
-                        captured_loops: cur_loops.clone(),
-                    };
-                    cur_conts.insert(name.clone(), closure);
+                        captured_vars: Rc::clone(&cur_vars),
+                        captured_conts: Rc::clone(&cur_conts),
+                        captured_loops: Rc::clone(&cur_loops),
+                    });
+                    Rc::make_mut(&mut cur_conts).insert(name.clone(), closure);
                     cur_expr = body;
                 }
                 Expr::CallCont { cont, args } => {
                     let closure = cur_conts
                         .get(cont)
-                        .cloned()
+                        .map(Rc::clone)
                         .ok_or_else(|| EvalError::UnboundVar(cont.clone()))?;
                     if closure.params.len() != args.len() {
                         return Err(EvalError::TypeMismatch(format!(
@@ -624,24 +682,22 @@ where
                             args.len()
                         )));
                     }
-                    let mut c_vars = closure.captured_vars;
+                    let mut c_vars = Rc::clone(&closure.captured_vars);
                     for (pname, arg) in closure.params.iter().zip(args) {
-                        c_vars.insert(
-                            pname.clone(),
-                            self.eval_expr(
-                                arg,
-                                &cur_vars,
-                                &cur_conts,
-                                &cur_loops,
-                                cur_fuel,
-                                rec_fuel,
-                            )?,
-                        );
+                        let val = self.eval_expr(
+                            arg,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?;
+                        Rc::make_mut(&mut c_vars).insert(pname.clone(), val);
                     }
                     cur_expr = closure.body;
                     cur_vars = c_vars;
-                    cur_conts = closure.captured_conts;
-                    cur_loops = closure.captured_loops;
+                    cur_conts = Rc::clone(&closure.captured_conts);
+                    cur_loops = Rc::clone(&closure.captured_loops);
                 }
                 Expr::LetFix {
                     name,
@@ -650,15 +706,15 @@ where
                     body,
                     ..
                 } => {
-                    let closure = LoopClosure {
+                    let closure = Rc::new(LoopClosure {
                         name: name.clone(),
                         params: params.iter().map(|(n, _)| n.clone()).collect(),
                         body: loop_body,
-                        captured_vars: cur_vars.clone(),
-                        captured_conts: cur_conts.clone(),
-                        captured_loops: cur_loops.clone(),
-                    };
-                    cur_loops.insert(name.clone(), closure);
+                        captured_vars: Rc::clone(&cur_vars),
+                        captured_conts: Rc::clone(&cur_conts),
+                        captured_loops: Rc::clone(&cur_loops),
+                    });
+                    Rc::make_mut(&mut cur_loops).insert(name.clone(), closure);
                     cur_expr = body;
                 }
                 Expr::CallLoop { loop_name, args } => {
@@ -667,7 +723,7 @@ where
                     }
                     let closure = cur_loops
                         .get(loop_name)
-                        .cloned()
+                        .map(Rc::clone)
                         .ok_or_else(|| EvalError::UnboundVar(loop_name.clone()))?;
                     if closure.params.len() != args.len() {
                         return Err(EvalError::TypeMismatch(format!(
@@ -676,25 +732,23 @@ where
                             args.len()
                         )));
                     }
-                    let mut l_vars = closure.captured_vars;
+                    let mut l_vars = Rc::clone(&closure.captured_vars);
                     for (pname, arg) in closure.params.iter().zip(args) {
-                        l_vars.insert(
-                            pname.clone(),
-                            self.eval_expr(
-                                arg,
-                                &cur_vars,
-                                &cur_conts,
-                                &cur_loops,
-                                cur_fuel,
-                                rec_fuel,
-                            )?,
-                        );
+                        let val = self.eval_expr(
+                            arg,
+                            &cur_vars,
+                            &cur_conts,
+                            &cur_loops,
+                            cur_fuel,
+                            rec_fuel,
+                        )?;
+                        Rc::make_mut(&mut l_vars).insert(pname.clone(), val);
                     }
-                    let mut l_loops = closure.captured_loops;
-                    l_loops.insert(closure.name.clone(), cur_loops[loop_name].clone());
+                    let mut l_loops = Rc::clone(&closure.captured_loops);
+                    Rc::make_mut(&mut l_loops).insert(closure.name.clone(), Rc::clone(&closure));
                     cur_expr = closure.body;
                     cur_vars = l_vars;
-                    cur_conts = closure.captured_conts;
+                    cur_conts = Rc::clone(&closure.captured_conts);
                     cur_loops = l_loops;
                     cur_fuel -= 1;
                 }

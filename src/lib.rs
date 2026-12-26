@@ -17,8 +17,8 @@ pub mod wit;
 pub use check::validate_module;
 pub use contracts::{apply_contracts, parse_contracts};
 pub use emit::{
-    EffectEncoding, RocqOptions, emit_lean, emit_rocq, emit_rocq_standalone,
-    emit_rocq_with_options, emit_sexp,
+    EffectEncoding, ParseEffectEncodingError, RocqOptions, emit_lean, emit_rocq,
+    emit_rocq_standalone, emit_rocq_with_options, emit_sexp,
 };
 pub use error::TranspileError;
 pub use ir::Module;
